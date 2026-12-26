@@ -18,6 +18,7 @@ pub struct GroupEditorModal {
     pub name_input: Entity<InputState>,
     pub desc_input: Entity<InputState>,
     pub validation_error: Option<String>,
+    pub _subscriptions: Vec<Subscription>,
 }
 
 impl GroupEditorModal {
@@ -32,6 +33,7 @@ impl GroupEditorModal {
             name_input,
             desc_input,
             validation_error: None,
+            _subscriptions: Vec::new(),
         }
     }
 

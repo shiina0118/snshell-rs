@@ -28,7 +28,7 @@ D:\snshell-rs
     ├── snshell-core/           # 核心领域模型：主机资产、认证策略、隧道规则、会话与配置协议
     ├── snshell-ssh/            # SSH 异步传输层：基于 nordisk-russh (纯 RustCrypto) 的多通道复用与隧道管理
     ├── snshell-sftp/           # SFTP 远程文件系统模型、POSIX 路径解析、路径跟随与传输任务队列
-    ├── snshell-terminal/       # 终端仿真层：alacritty_terminal 网格配置、portable-pty 本地终端与命令缓冲
+    ├── snshell-terminal/       # 终端仿真层：alacritty_terminal 远程 SSH VTE 字符网格与选区引擎
     ├── snshell-monitor/        # 服务器监控层：无 Agent /proc 采集脚本、指标差分解析器与遥测快照模型
     ├── snshell-ui/             # GPUI Kit 视图层：FinalShell 风格可拖拽分屏四区联动桌面工作台
     └── snshell-app/            # 桌面应用入口二进制 (bin: snshell)
@@ -59,7 +59,7 @@ cargo run -p snshell-app
 
 - **`Ctrl + B`**：显隐左侧悬浮主机列表（一键切换沉浸全屏圆角终端）
 - **`Ctrl + E`**：按需呼出 / 收起右侧轻量 SFTP 远程文件抽屉（开启「跟随中」后，终端执行 `cd /var/log` 或 `cd /etc/nginx` 将自动联动跳转）
-- **`Ctrl + T`**：新建本地 PowerShell 终端会话标签
+- **`Ctrl + T`**：新建远程 SSH 主机连接
 - **`Ctrl + W`**：关闭当前激活会话标签
 - **`Ctrl + Q`**：退出应用
 - **顶栏右上角图标**：一键切换 SFTP 抽屉、切换 **深邃黑曜石（Dark） / 柔和雾白（Light）** 双层悬浮画布主题。

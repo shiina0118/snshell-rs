@@ -20,20 +20,25 @@ pub enum InlineGroupMode {
     ConfirmDelete,
 }
 
-/// State backing the monochrome New / Edit SSH Host modal card (with inline group CRUD).
+/// State backing the monochrome New / Edit SSH Host modal card (with inline group CRUD,
+/// independent password / key-path / passphrase inputs, and 2-step delete confirmation).
 pub struct HostEditorModal {
     pub editing_id: Option<String>,
     pub group_id: String,
     pub inline_group_mode: InlineGroupMode,
     pub inline_group_input: Entity<InputState>,
     pub use_private_key: bool,
+    pub confirm_delete_host: bool,
     pub name_input: Entity<InputState>,
     pub host_input: Entity<InputState>,
     pub port_input: Entity<InputState>,
     pub user_input: Entity<InputState>,
-    pub secret_input: Entity<InputState>,
+    pub password_input: Entity<InputState>,
+    pub key_path_input: Entity<InputState>,
+    pub passphrase_input: Entity<InputState>,
     pub remote_dir_input: Entity<InputState>,
     pub validation_error: Option<String>,
+    pub _subscriptions: Vec<Subscription>,
 }
 
 impl HostEditorModal {
@@ -41,8 +46,9 @@ impl HostEditorModal {
         let inline_group_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入分组名称..."));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如: hk-prod-01"));
-        let host_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如: 192.168.1.100 或 example.com"));
+        let host_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如: 192.168.1.100 或 example.com")
+        });
         let port_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("22");
             s.set_value("22", window, cx);
@@ -53,8 +59,17 @@ impl HostEditorModal {
             s.set_value("root", window, cx);
             s
         });
-        let secret_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入 SSH 登录密码"));
+        let password_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入 SSH 登录密码 (按 Enter 直接连接)"));
+        let key_path_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("例如: ~/.ssh/id_ed25519 或点击右侧浏览...");
+            s.set_value("~/.ssh/id_ed25519", window, cx);
+            s
+        });
+        let passphrase_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("若私钥设置了加密口令请填写，无口令留空")
+        });
         let remote_dir_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("/root");
             s.set_value("/root", window, cx);
@@ -67,13 +82,17 @@ impl HostEditorModal {
             inline_group_mode: InlineGroupMode::None,
             inline_group_input,
             use_private_key: false,
+            confirm_delete_host: false,
             name_input,
             host_input,
             port_input,
             user_input,
-            secret_input,
+            password_input,
+            key_path_input,
+            passphrase_input,
             remote_dir_input,
             validation_error: None,
+            _subscriptions: Vec::new(),
         }
     }
 
@@ -122,14 +141,22 @@ impl HostEditorModal {
             AuthMethod::Password { password, .. } => {
                 modal.use_private_key = false;
                 modal
-                    .secret_input
+                    .password_input
                     .update(cx, |s, cx| s.set_value(password, window, cx));
             }
-            AuthMethod::PrivateKey { key_path, .. } => {
+            AuthMethod::PrivateKey {
+                key_path,
+                passphrase,
+            } => {
                 modal.use_private_key = true;
                 modal
-                    .secret_input
+                    .key_path_input
                     .update(cx, |s, cx| s.set_value(key_path, window, cx));
+                if let Some(pp) = passphrase {
+                    modal
+                        .passphrase_input
+                        .update(cx, |s, cx| s.set_value(pp, window, cx));
+                }
             }
             AuthMethod::SshAgent => {
                 modal.use_private_key = false;
@@ -148,6 +175,7 @@ pub fn render_host_editor_modal(
     let is_editing = modal.editing_id.is_some();
     let editing_id_for_del = modal.editing_id.clone();
     let use_key = modal.use_private_key;
+    let confirm_delete_host = modal.confirm_delete_host;
     let inline_mode = modal.inline_group_mode;
     let selected_group_id = modal.group_id.clone();
     let is_custom_group_selected = !selected_group_id.is_empty()
@@ -216,7 +244,8 @@ pub fn render_host_editor_modal(
             .into_any_element()
     };
 
-    let mut group_pills: Vec<AnyElement> = Vec::with_capacity(workbench.config.inventory.groups.len() + 1);
+    let mut group_pills: Vec<AnyElement> =
+        Vec::with_capacity(workbench.config.inventory.groups.len() + 1);
     group_pills.push(make_group_pill(
         "modal-grp-ungrouped".into(),
         "不分组".into(),
@@ -270,34 +299,45 @@ pub fn render_host_editor_modal(
             })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    let in_inline = this
-                        .host_modal
-                        .as_ref()
-                        .map(|m| m.inline_group_mode != InlineGroupMode::None)
-                        .unwrap_or(false);
-                    if in_inline {
-                        if let Some(m) = &mut this.host_modal {
+                    let handled_substate = if let Some(m) = &mut this.host_modal {
+                        if m.confirm_delete_host {
+                            m.confirm_delete_host = false;
+                            true
+                        } else if m.inline_group_mode != InlineGroupMode::None {
                             m.inline_group_mode = InlineGroupMode::None;
                             m.validation_error = None;
-                            cx.notify();
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if handled_substate {
+                        cx.notify();
                     } else {
                         this.close_host_modal(window, cx);
                     }
                     cx.stop_propagation();
                 } else if ev.keystroke.key == "enter" {
-                    let in_inline_edit = this
+                    let (in_inline_edit, can_submit_form) = this
                         .host_modal
                         .as_ref()
                         .map(|m| {
-                            matches!(
+                            let inline = matches!(
                                 m.inline_group_mode,
                                 InlineGroupMode::Creating | InlineGroupMode::Renaming
-                            )
+                            );
+                            let submit = m.inline_group_mode == InlineGroupMode::None
+                                && !m.confirm_delete_host;
+                            (inline, submit)
                         })
-                        .unwrap_or(false);
+                        .unwrap_or((false, false));
                     if in_inline_edit {
                         this.commit_inline_group_action(cx);
+                        cx.stop_propagation();
+                    } else if can_submit_form {
+                        this.save_host_modal_and_connect(window, cx);
                         cx.stop_propagation();
                     }
                 }
@@ -307,7 +347,7 @@ pub fn render_host_editor_modal(
                     .id("host-modal-card")
                     .occlude()
                     .cursor_default()
-                    .w(px(480.))
+                    .w(px(492.))
                     .p_5()
                     .gap_3p5()
                     .rounded(px(12.))
@@ -628,16 +668,16 @@ pub fn render_host_editor_modal(
                                     .child(Input::new(&modal.remote_dir_input).small()),
                             ),
                     )
-                    // Auth Method Toggle + Secret/Key Path
+                    // Auth Method Toggle + Independent Password / Key-Path + Passphrase fields
                     .child(
                         v_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
                                 h_flex()
                                     .justify_between()
                                     .items_center()
                                     .child(field_label(if use_key {
-                                        "私钥文件路径 (例如 ~/.ssh/id_ed25519) *"
+                                        "私钥文件路径 *"
                                     } else {
                                         "SSH 登录密码 *"
                                     }))
@@ -671,9 +711,12 @@ pub fn render_host_editor_modal(
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         if let Some(m) = &mut this.host_modal {
                                                             m.use_private_key = false;
-                                                            m.secret_input.update(cx, |s, cx| {
-                                                                s.set_value("", window, cx);
-                                                            });
+                                                            m.validation_error = None;
+                                                            let fh = m
+                                                                .password_input
+                                                                .read(cx)
+                                                                .focus_handle(cx);
+                                                            fh.focus(window, cx);
                                                             cx.notify();
                                                         }
                                                     }))
@@ -706,13 +749,29 @@ pub fn render_host_editor_modal(
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         if let Some(m) = &mut this.host_modal {
                                                             m.use_private_key = true;
-                                                            m.secret_input.update(cx, |s, cx| {
-                                                                s.set_value(
-                                                                    "~/.ssh/id_ed25519",
-                                                                    window,
+                                                            m.validation_error = None;
+                                                            if m.key_path_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .trim()
+                                                                .is_empty()
+                                                            {
+                                                                m.key_path_input.update(
                                                                     cx,
+                                                                    |s, cx| {
+                                                                        s.set_value(
+                                                                            "~/.ssh/id_ed25519",
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
                                                                 );
-                                                            });
+                                                            }
+                                                            let fh = m
+                                                                .key_path_input
+                                                                .read(cx)
+                                                                .focus_handle(cx);
+                                                            fh.focus(window, cx);
                                                             cx.notify();
                                                         }
                                                     }))
@@ -720,40 +779,106 @@ pub fn render_host_editor_modal(
                                             ),
                                     ),
                             )
-                            .child(if use_key {
-                                Input::new(&modal.secret_input)
-                                    .small()
-                                    .cleanable(true)
-                                    .into_any_element()
-                            } else {
-                                Input::new(&modal.secret_input)
-                                    .small()
-                                    .content_type(InputContentType::Password)
-                                    .mask_toggle()
-                                    .cleanable(true)
-                                    .into_any_element()
+                            .when(!use_key, |this| {
+                                this.child(
+                                    Input::new(&modal.password_input)
+                                        .small()
+                                        .content_type(InputContentType::Password)
+                                        .mask_toggle()
+                                        .cleanable(true),
+                                )
+                            })
+                            .when(use_key, |this| {
+                                this.child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div().flex_1().child(
+                                                Input::new(&modal.key_path_input)
+                                                    .small()
+                                                    .cleanable(true),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new("modal-browse-key")
+                                                .small()
+                                                .secondary()
+                                                .icon(IconName::FolderOpen)
+                                                .label("浏览...")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.browse_private_key_file(window, cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(field_label("私钥口令 Passphrase (可选)"))
+                                        .child(
+                                            Input::new(&modal.passphrase_input)
+                                                .small()
+                                                .content_type(InputContentType::Password)
+                                                .mask_toggle()
+                                                .cleanable(true),
+                                        ),
+                                )
                             }),
                     )
                     .when_some(modal.validation_error.clone(), |this, err| {
                         this.child(div().text_size(px(12.5)).text_color(pal.danger).child(err))
                     })
-                    // Footer Actions
+                    // Footer Actions (with 2-step delete confirmation)
                     .child(
                         h_flex()
                             .pt_1()
                             .justify_between()
                             .items_center()
                             .child(div().when_some(editing_id_for_del, |this, id| {
-                                this.child(
-                                    Button::new("modal-delete-host")
-                                        .small()
-                                        .danger()
-                                        .ghost()
-                                        .label("删除主机")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.delete_host(&id, window, cx);
-                                        })),
-                                )
+                                if confirm_delete_host {
+                                    this.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new("modal-delete-host-cancel")
+                                                    .xsmall()
+                                                    .secondary()
+                                                    .label("取消")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(m) = &mut this.host_modal {
+                                                            m.confirm_delete_host = false;
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("modal-delete-host-confirm")
+                                                    .xsmall()
+                                                    .danger()
+                                                    .label("确认永久删除")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.delete_host(&id, window, cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                } else {
+                                    this.child(
+                                        Button::new("modal-delete-host")
+                                            .small()
+                                            .danger()
+                                            .ghost()
+                                            .label("删除主机")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = &mut this.host_modal {
+                                                    m.confirm_delete_host = true;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                }
                             }))
                             .child(
                                 h_flex()
@@ -771,6 +896,7 @@ pub fn render_host_editor_modal(
                                         Button::new("modal-save-connect")
                                             .small()
                                             .primary()
+                                            .tooltip("保存配置并发起 SSH 连接 (Enter)")
                                             .label("保存并真实连接")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.save_host_modal_and_connect(window, cx);

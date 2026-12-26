@@ -17,14 +17,11 @@ impl Default for SessionId {
     }
 }
 
-/// Session backend type opened inside a tab.
+/// Remote SSH session backend type opened inside a tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionKind {
     SshRemote {
         host_id: String,
-    },
-    LocalShell {
-        shell_name: String,
     },
 }
 

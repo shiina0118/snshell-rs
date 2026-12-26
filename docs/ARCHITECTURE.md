@@ -10,7 +10,7 @@ flowchart TD
     UI["snshell-ui (GPUI Kit 1.1 工作台 · Dock/Resizable 分屏 · 主题系统)"]
     SSH["snshell-ssh (russh 异步连接池 · 跳板机与端口转发隧道)"]
     SFTP["snshell-sftp (SFTP v3 目录缓存 · 路径跟随协调 · 分块传输队列)"]
-    Term["snshell-terminal (alacritty_terminal VTE 网格 · portable-pty ConPTY)"]
+    Term["snshell-terminal (alacritty_terminal 远程 VTE 网格与选区引擎)"]
     Mon["snshell-monitor (无 Agent /proc 探针脚本 · CPU/Mem/Net/Disk 解析)"]
     Core["snshell-core (HostInventory · SessionDescriptor · AppConfig · Error)"]
 
@@ -54,8 +54,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **GPUI 主线程 / 渲染帧循环** | `gpui_kit` 窗口、`SnShellWorkbench` 各面板 Entity | 仅做状态读取与 GPU 图元构建；单帧预算 `< 8ms`（支持 120Hz 高刷屏幕）。 |
 | **GPUI Background Executor** | 轻量 UI 定时调度、配置序列化、目录排序过滤 | 通过 `cx.spawn(async move \|this, cx\| ...)` 唤醒 `Entity::update` 并触发 `cx.notify()`。 |
-| **Tokio Multi-Thread Runtime** | `snshell-ssh` TCP/SSH 加密流、SFTP 大文件分块 I/O | 独立后台线程池运行；网络字节流先写入后台环形缓冲/VTE 解析器，按 **16ms 帧节流（Frame Coalescing）** 批量通知 GPUI 重绘，杜绝事件风暴。 |
-| **OS Native PTY 读写线程** | `portable-pty` (Windows ConPTY / Unix PTY) | 阻塞式 OS 管道读取在专属后台线程完成，通过有界 `mpsc::channel` 向终端状态机投递字节块并施加背压。 |
+| **Tokio Multi-Thread Runtime** | `snshell-ssh` TCP/SSH 加密流、SFTP 大文件分块 I/O | 独立后台线程池运行；网络字节流先写入后台环形缓冲/VTE 解析器，按 **16ms~30ms 帧节流（Frame Coalescing）** 批量通知 GPUI 重绘，杜绝事件风暴。 |
 
 ---
 

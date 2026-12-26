@@ -78,6 +78,7 @@ pub struct StyledSpan {
     pub bold: bool,
     pub underline: bool,
     pub is_cursor: bool,
+    pub is_selected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +92,42 @@ pub struct TerminalRenderSnapshot {
     pub display_offset: usize,
     pub title: Option<String>,
     pub detected_cwd: Option<String>,
+    pub has_selection: bool,
+}
+
+/// Grid-relative selection coordinate (`line` can be negative in scrollback history).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GridSelectionPoint {
+    pub line: i32,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalSelection {
+    anchor: GridSelectionPoint,
+    head: GridSelectionPoint,
+    active: bool,
+}
+
+impl TerminalSelection {
+    fn ordered_bounds(&self) -> Option<(GridSelectionPoint, GridSelectionPoint)> {
+        if !self.active {
+            return None;
+        }
+        if self.anchor <= self.head {
+            Some((self.anchor, self.head))
+        } else {
+            Some((self.head, self.anchor))
+        }
+    }
+
+    fn contains(&self, line: i32, col: usize) -> bool {
+        let Some((start, end)) = self.ordered_bounds() else {
+            return false;
+        };
+        let pt = GridSelectionPoint { line, col };
+        pt >= start && pt <= end
+    }
 }
 
 /// Real VTE / xterm-256color state machine powered by `alacritty_terminal::Term`.
@@ -102,6 +139,7 @@ pub struct VteTerminalEngine {
     rows: u16,
     last_title: Option<String>,
     detected_cwd: Option<String>,
+    selection: Option<TerminalSelection>,
 }
 
 impl VteTerminalEngine {
@@ -124,6 +162,7 @@ impl VteTerminalEngine {
             rows,
             last_title: None,
             detected_cwd: None,
+            selection: None,
         }
     }
 
@@ -139,8 +178,270 @@ impl VteTerminalEngine {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
+    pub fn alt_screen_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
     pub fn detected_cwd(&self) -> Option<&str> {
         self.detected_cwd.as_deref()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection.as_ref().is_some_and(|s| s.active)
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        let had_active = self.has_selection();
+        self.selection = None;
+        had_active
+    }
+
+    fn viewport_to_grid_point(&self, view_row: usize, col: usize) -> GridSelectionPoint {
+        let grid = self.term.grid();
+        let screen_lines = grid.screen_lines();
+        let num_cols = grid.columns();
+        let clamped_row = view_row.min(screen_lines.saturating_sub(1));
+        let mut clamped_col = col.min(num_cols.saturating_sub(1));
+
+        let line_ix = clamped_row as i32 - grid.display_offset() as i32;
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        let safe_line = line_ix.clamp(top, bottom);
+
+        let row_ref = &grid[Line(safe_line)];
+        if clamped_col > 0
+            && row_ref[Column(clamped_col)]
+                .flags
+                .contains(Flags::WIDE_CHAR_SPACER)
+        {
+            clamped_col -= 1;
+        }
+
+        GridSelectionPoint {
+            line: safe_line,
+            col: clamped_col,
+        }
+    }
+
+    /// Starts a potential drag selection anchor at `(view_row, col)` (inactive until dragged).
+    pub fn begin_selection(&mut self, view_row: usize, col: usize) -> bool {
+        let had_active = self.has_selection();
+        let pt = self.viewport_to_grid_point(view_row, col);
+        self.selection = Some(TerminalSelection {
+            anchor: pt,
+            head: pt,
+            active: false,
+        });
+        had_active
+    }
+
+    /// Extends an ongoing drag or Shift-click selection to `(view_row, col)`.
+    pub fn extend_selection(
+        &mut self,
+        view_row: usize,
+        col: usize,
+        allow_single_cell: bool,
+    ) -> bool {
+        let pt = self.viewport_to_grid_point(view_row, col);
+        let prev = self.selection;
+        let next = match self.selection {
+            Some(mut sel) => {
+                sel.head = pt;
+                if sel.anchor != sel.head || allow_single_cell {
+                    sel.active = true;
+                }
+                sel
+            }
+            None => TerminalSelection {
+                anchor: pt,
+                head: pt,
+                active: allow_single_cell,
+            },
+        };
+        self.selection = Some(next);
+        prev != self.selection
+    }
+
+    /// Double-click word selection (automatically groups IPs, POSIX paths, URLs, identifiers).
+    pub fn select_word_at(&mut self, view_row: usize, col: usize) -> bool {
+        let pt = self.viewport_to_grid_point(view_row, col);
+        let grid = self.term.grid();
+        let num_cols = grid.columns();
+        if num_cols == 0 {
+            return false;
+        }
+
+        let row_ref = &grid[Line(pt.line)];
+        let target_ch = normalize_cell_char(row_ref[Column(pt.col)].c);
+        let target_class = char_word_class(target_ch);
+
+        let mut left = pt.col;
+        while left > 0 {
+            let mut probe = left - 1;
+            if probe > 0
+                && row_ref[Column(probe)]
+                    .flags
+                    .contains(Flags::WIDE_CHAR_SPACER)
+            {
+                probe -= 1;
+            }
+            let ch = normalize_cell_char(row_ref[Column(probe)].c);
+            if char_word_class(ch) == target_class {
+                left = probe;
+            } else {
+                break;
+            }
+        }
+
+        let mut right = pt.col;
+        loop {
+            let step = if row_ref[Column(right)].flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            let probe = right + step;
+            if probe >= num_cols {
+                break;
+            }
+            let ch = normalize_cell_char(row_ref[Column(probe)].c);
+            if char_word_class(ch) == target_class {
+                right = probe;
+            } else {
+                break;
+            }
+        }
+
+        let next = TerminalSelection {
+            anchor: GridSelectionPoint {
+                line: pt.line,
+                col: left,
+            },
+            head: GridSelectionPoint {
+                line: pt.line,
+                col: right,
+            },
+            active: true,
+        };
+        let changed = self.selection != Some(next);
+        self.selection = Some(next);
+        changed
+    }
+
+    /// Triple-click logical line selection (follows soft-wrapped `WRAPLINE` rows automatically).
+    pub fn select_line_at(&mut self, view_row: usize) -> bool {
+        let pt = self.viewport_to_grid_point(view_row, 0);
+        let grid = self.term.grid();
+        let num_cols = grid.columns();
+        if num_cols == 0 {
+            return false;
+        }
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        let last_col = num_cols - 1;
+
+        let mut start_line = pt.line;
+        while start_line > top {
+            let prev_row = &grid[Line(start_line - 1)];
+            if prev_row[Column(last_col)].flags.contains(Flags::WRAPLINE) {
+                start_line -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut end_line = pt.line;
+        while end_line < bottom {
+            let cur_row = &grid[Line(end_line)];
+            if cur_row[Column(last_col)].flags.contains(Flags::WRAPLINE) {
+                end_line += 1;
+            } else {
+                break;
+            }
+        }
+
+        let next = TerminalSelection {
+            anchor: GridSelectionPoint {
+                line: start_line,
+                col: 0,
+            },
+            head: GridSelectionPoint {
+                line: end_line,
+                col: last_col,
+            },
+            active: true,
+        };
+        let changed = self.selection != Some(next);
+        self.selection = Some(next);
+        changed
+    }
+
+    /// Extracts selected text from the terminal grid & scrollback buffer.
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection.as_ref()?.ordered_bounds()?;
+        let grid = self.term.grid();
+        let num_cols = grid.columns();
+        if num_cols == 0 {
+            return None;
+        }
+
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        if end.line < top || start.line > bottom {
+            return None;
+        }
+
+        let first_line = start.line.max(top);
+        let last_line = end.line.min(bottom);
+        let mut out = String::new();
+
+        for line_ix in first_line..=last_line {
+            let row_ref = &grid[Line(line_ix)];
+            let col_start = if line_ix == start.line {
+                start.col.min(num_cols - 1)
+            } else {
+                0
+            };
+            let col_end = if line_ix == end.line {
+                end.col.min(num_cols - 1)
+            } else {
+                num_cols - 1
+            };
+
+            let mut line_buf = String::new();
+            for col_ix in col_start..=col_end {
+                let cell = &row_ref[Column(col_ix)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                line_buf.push(normalize_cell_char(cell.c));
+                if let Some(zw) = cell.zerowidth() {
+                    for z in zw {
+                        line_buf.push(*z);
+                    }
+                }
+            }
+
+            let is_wrapped = col_end == num_cols - 1
+                && row_ref[Column(num_cols - 1)]
+                    .flags
+                    .contains(Flags::WRAPLINE);
+
+            if is_wrapped && line_ix < last_line {
+                out.push_str(&line_buf);
+            } else {
+                let trimmed = line_buf.trim_end_matches(' ');
+                out.push_str(trimmed);
+                if line_ix < last_line {
+                    out.push('\n');
+                }
+            }
+        }
+
+        if out.is_empty() { None } else { Some(out) }
     }
 
     /// Feeds raw PTY / SSH stdout bytes into the VTE state machine and returns any DSR/DA replies.
@@ -180,6 +481,7 @@ impl VteTerminalEngine {
         }
         self.cols = cols;
         self.rows = rows;
+        self.selection = None;
         self.term
             .resize(TermDimensions::new(cols as usize, rows as usize));
     }
@@ -205,6 +507,7 @@ impl VteTerminalEngine {
         let show_cursor =
             display_offset == 0 && self.term.mode().contains(TermMode::SHOW_CURSOR);
         let cursor_pt = grid.cursor.point;
+        let active_sel = self.selection.filter(|s| s.active);
 
         let default_fg = if is_dark {
             [238, 238, 238]
@@ -215,6 +518,16 @@ impl VteTerminalEngine {
             [9, 9, 9]
         } else {
             [255, 255, 255]
+        };
+        let sel_fg = if is_dark {
+            [252, 252, 252]
+        } else {
+            [12, 18, 32]
+        };
+        let sel_bg = if is_dark {
+            [42, 82, 138]
+        } else {
+            [191, 219, 254]
         };
 
         let mut rows = Vec::with_capacity(screen_lines);
@@ -234,6 +547,7 @@ impl VteTerminalEngine {
                     continue;
                 }
 
+                let is_selected = active_sel.is_some_and(|sel| sel.contains(grid_line.0, col_ix));
                 let is_cursor =
                     show_cursor && cursor_pt.line == grid_line && cursor_pt.column.0 == col_ix;
                 let bold = cell.flags.contains(Flags::BOLD);
@@ -249,7 +563,10 @@ impl VteTerminalEngine {
                     fg = resolved_bg;
                 }
 
-                if is_cursor {
+                if is_selected {
+                    fg = sel_fg;
+                    bg = Some(sel_bg);
+                } else if is_cursor {
                     fg = if is_dark { [9, 9, 9] } else { [255, 255, 255] };
                     bg = Some(if is_dark {
                         [235, 235, 235]
@@ -258,7 +575,7 @@ impl VteTerminalEngine {
                     });
                 }
 
-                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                let ch = normalize_cell_char(cell.c);
 
                 if let Some(last) = spans.last_mut()
                     && last.fg == fg
@@ -266,6 +583,7 @@ impl VteTerminalEngine {
                     && last.bold == bold
                     && last.underline == underline
                     && last.is_cursor == is_cursor
+                    && last.is_selected == is_selected
                 {
                     last.text.push(ch);
                     if let Some(zw) = cell.zerowidth() {
@@ -288,6 +606,7 @@ impl VteTerminalEngine {
                         bold,
                         underline,
                         is_cursor,
+                        is_selected,
                     });
                 }
             }
@@ -296,6 +615,7 @@ impl VteTerminalEngine {
             if let Some(last) = spans.last_mut()
                 && last.bg.is_none()
                 && !last.is_cursor
+                && !last.is_selected
                 && !last.underline
             {
                 let trimmed_len = last.text.trim_end_matches(' ').len();
@@ -313,11 +633,31 @@ impl VteTerminalEngine {
             display_offset,
             title: self.last_title.clone(),
             detected_cwd: self.detected_cwd.clone(),
+            has_selection: active_sel.is_some(),
         }
     }
 }
 
-/// Thread-safe shared terminal state bridging background ConPTY / SSH I/O threads with GPUI.
+fn normalize_cell_char(c: char) -> char {
+    if c == '\0' { ' ' } else { c }
+}
+
+fn char_word_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric()
+        || matches!(
+            c,
+            '_' | '-' | '.' | '/' | '~' | '@' | ':' | '+' | '%' | '=' | '?'
+        )
+    {
+        1
+    } else {
+        2
+    }
+}
+
+/// Thread-safe shared terminal state bridging background SSH PTY I/O threads with GPUI.
 pub struct SharedTerminalState {
     pub engine: Mutex<VteTerminalEngine>,
     pub revision: AtomicU64,

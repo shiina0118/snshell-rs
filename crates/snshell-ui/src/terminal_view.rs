@@ -12,7 +12,50 @@ use crate::{
     workbench::{SessionBackend, SnShellWorkbench},
 };
 
-/// Translates a GPUI `Keystroke` into xterm-256color / ConPTY VT byte sequences.
+/// Live pixel & cell geometry measured on the inner terminal grid canvas.
+#[derive(Debug, Clone, Copy)]
+pub struct TerminalViewportMetrics {
+    pub bounds: Bounds<Pixels>,
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Default for TerminalViewportMetrics {
+    fn default() -> Self {
+        Self {
+            bounds: Bounds::default(),
+            cell_width: 8.4,
+            cell_height: 20.0,
+            cols: 118,
+            rows: 30,
+        }
+    }
+}
+
+fn measure_monospace_cell_width(window: &Window) -> f32 {
+    let sample = SharedString::from("MMMMMMMMMM");
+    let run = TextRun {
+        len: sample.len(),
+        font: font("Consolas"),
+        color: gpui_kit::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(sample, px(14.), &[run], None);
+    let w = shaped.width.as_f32() / 10.0;
+    if w.is_finite() && w > 2.0 {
+        w
+    } else {
+        8.4
+    }
+}
+
+/// Translates a GPUI `Keystroke` into xterm-256color SSH PTY VT byte sequences.
 pub fn encode_keystroke_to_vt(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     let key = ks.key.as_str();
     let ctrl = ks.modifiers.control;
@@ -20,12 +63,12 @@ pub fn encode_keystroke_to_vt(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8
     let shift = ks.modifiers.shift;
 
     // Reserve global workbench shortcuts so Ctrl+B / Ctrl+E / Ctrl+T / Ctrl+W / Ctrl+Q still work
-    if ctrl && !shift && !alt && matches!(key, "b" | "e" | "t" | "w" | "q" | "v") {
+    if ctrl && !shift && !alt && matches!(key, "b" | "e" | "t" | "w" | "q") {
         return None;
     }
 
-    // Ctrl + letter control codes (Ctrl+C = 0x03, Ctrl+D = 0x04, Ctrl+L = 0x0C, Ctrl+Z = 0x1A, etc.)
-    if ctrl && !alt && key.len() == 1 {
+    // Ctrl + letter control codes (Ctrl+C = 0x03, Ctrl+D = 0x04, Ctrl+L = 0x0C, Ctrl+V = 0x16, etc.)
+    if ctrl && !shift && !alt && key.len() == 1 {
         let ch = key.as_bytes()[0].to_ascii_lowercase();
         if ch.is_ascii_lowercase() {
             return Some(vec![ch - b'a' + 1]);
@@ -120,7 +163,7 @@ pub fn render_terminal_pane(
             .justify_center()
             .text_size(px(13.5))
             .text_color(pal.ink_muted)
-            .child("从左侧选择主机或按 Ctrl+T 新建本地 PowerShell 终端")
+            .child("从左侧选择主机或按 Ctrl+T 新建 SSH 连接")
             .into_any_element();
     };
 
@@ -135,8 +178,11 @@ pub fn render_terminal_pane(
     };
     let is_ssh = demo_host_id.is_some();
 
+    let current_tab_dims = active_tab.dimensions();
     let snap = active_tab.render_vte_snapshot(pal.is_dark);
     let scroll_offset = snap.display_offset;
+    let has_selection = snap.has_selection;
+    let clipboard_toast = workbench.active_clipboard_feedback().map(str::to_string);
 
     let active_tunnels: Vec<String> = active_tab
         .tunnels
@@ -164,24 +210,25 @@ pub fn render_terminal_pane(
                         b: sp.fg[2] as f32 / 255.0,
                         a: 1.0,
                     });
+                    let show_unfocused_ring = sp.is_cursor && !sp.is_selected && !is_focused;
                     let mut el = div()
                         .text_color(fg_hsla)
                         .when(sp.bold, |d| d.font_weight(FontWeight::BOLD))
-                        .when(sp.is_cursor && !is_focused, |d| {
+                        .when(show_unfocused_ring, |d| {
                             d.border_1().border_color(pal.accent)
                         })
                         .child(sp.text.clone());
 
-                    if let Some(bg_rgb) = sp.bg {
-                        if !sp.is_cursor || is_focused {
-                            let bg_hsla = Hsla::from(Rgba {
-                                r: bg_rgb[0] as f32 / 255.0,
-                                g: bg_rgb[1] as f32 / 255.0,
-                                b: bg_rgb[2] as f32 / 255.0,
-                                a: 1.0,
-                            });
-                            el = el.bg(bg_hsla);
-                        }
+                    if let Some(bg_rgb) = sp.bg
+                        && (sp.is_selected || !sp.is_cursor || is_focused)
+                    {
+                        let bg_hsla = Hsla::from(Rgba {
+                            r: bg_rgb[0] as f32 / 255.0,
+                            g: bg_rgb[1] as f32 / 255.0,
+                            b: bg_rgb[2] as f32 / 255.0,
+                            a: 1.0,
+                        });
+                        el = el.bg(bg_hsla);
                     }
                     el.into_any_element()
                 })
@@ -204,9 +251,11 @@ pub fn render_terminal_pane(
         .iter()
         .map(|qc| {
             let cmd = qc.command.clone();
+            let tip = format!("点击发送: {}", qc.command.trim_end());
             Button::new(SharedString::from(format!("arc-qc-{}", qc.id)))
                 .xsmall()
                 .secondary()
+                .tooltip(tip)
                 .label(qc.label.clone())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.send_bytes_to_active_tab(cmd.as_bytes(), cx);
@@ -218,6 +267,44 @@ pub fn render_terminal_pane(
 
     let edit_id_for_btn = demo_host_id.clone();
     let reconnect_id = demo_host_id;
+
+    // Zero-cost layout measurement probe driving dynamic cols × rows resize & mouse cell hit-testing
+    let metrics_slot = workbench.viewport_metrics.clone();
+    let wb_weak = cx.entity().downgrade();
+    let cell_w = measure_monospace_cell_width(window);
+    let viewport_probe = canvas(
+        move |bounds, window, _cx| {
+            let avail_w = bounds.size.width.as_f32();
+            let avail_h = bounds.size.height.as_f32();
+            if avail_w >= 40.0 && avail_h >= 40.0 {
+                let cell_h = 20.0_f32;
+                let new_cols = ((avail_w / cell_w).floor() as u16).clamp(20, 500);
+                let new_rows = ((avail_h / cell_h).floor() as u16).clamp(5, 200);
+                let mut need_resize = current_tab_dims != (new_cols, new_rows);
+                if let Ok(mut guard) = metrics_slot.lock() {
+                    if (guard.cols, guard.rows) != (new_cols, new_rows) {
+                        need_resize = true;
+                    }
+                    *guard = TerminalViewportMetrics {
+                        bounds,
+                        cell_width: cell_w,
+                        cell_height: cell_h,
+                        cols: new_cols,
+                        rows: new_rows,
+                    };
+                }
+                if need_resize {
+                    window.on_next_frame(move |_window, cx| {
+                        let _ = wb_weak.update(cx, |this, cx| {
+                            this.apply_terminal_viewport_resize(new_cols, new_rows, cx);
+                        });
+                    });
+                }
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .size_full();
 
     v_flex()
         .flex_1()
@@ -252,13 +339,34 @@ pub fn render_terminal_pane(
                         .when(scroll_offset > 0, |this| {
                             this.child(
                                 div()
+                                    .id("btn-term-scroll-bottom")
+                                    .cursor_pointer()
                                     .px_2()
                                     .py_0p5()
                                     .rounded(px(6.))
                                     .bg(pal.pill_active)
+                                    .hover(move |s| s.bg(pal.pill_hover))
                                     .text_size(px(11.5))
                                     .text_color(pal.amber)
-                                    .child(format!("历史回溯 -{scroll_offset} 行")),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.scroll_active_terminal_to_bottom(cx);
+                                        this.terminal_focus.focus(window, cx);
+                                    }))
+                                    .child(format!("历史回溯 -{scroll_offset} 行 · 回到底部")),
+                            )
+                        })
+                        .when_some(clipboard_toast, |this, msg| {
+                            this.child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(pal.field_bg)
+                                    .border_1()
+                                    .border_color(pal.subtle_line)
+                                    .text_size(px(11.5))
+                                    .text_color(pal.emerald)
+                                    .child(format!("✓ {msg}")),
                             )
                         }),
                 )
@@ -317,11 +425,27 @@ pub fn render_terminal_pane(
                                     })),
                             )
                         })
+                        .when(has_selection, |this| {
+                            this.child(
+                                Button::new("arc-copy-selection")
+                                    .xsmall()
+                                    .primary()
+                                    .tooltip("复制选中内容 (Ctrl+C / Ctrl+Shift+C / 右键)")
+                                    .icon(IconName::Copy)
+                                    .label("复制选中")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.copy_terminal_selection(true, window, cx);
+                                        this.terminal_focus.focus(window, cx);
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("arc-paste-clipboard")
                                 .xsmall()
                                 .ghost()
-                                .tooltip("粘贴剪贴板文本 (Ctrl+V)")
+                                .tooltip(
+                                    "粘贴剪贴板 (Ctrl+Shift+V / 右键；普通命令行下支持 Ctrl+V)",
+                                )
                                 .icon(IconName::Copy)
                                 .label("粘贴")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -338,6 +462,7 @@ pub fn render_terminal_pane(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.config.layout.show_quick_commands =
                                         !this.config.layout.show_quick_commands;
+                                    let _ = this.config.save_default();
                                     cx.notify();
                                 })),
                         )
@@ -350,13 +475,14 @@ pub fn render_terminal_pane(
                                     .icon(IconName::Folder)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.config.layout.show_sftp_panel = true;
+                                        let _ = this.config.save_default();
                                         cx.notify();
                                     })),
                             )
                         }),
                 ),
         )
-        // Focusable direct-input VTE terminal grid canvas
+        // Focusable direct-input VTE terminal grid canvas (mouse drag selection + auto-resize)
         .child(
             div()
                 .id("arc-live-vte-canvas")
@@ -369,27 +495,127 @@ pub fn render_terminal_pane(
                 .font_family("Consolas")
                 .text_size(px(14.))
                 .overflow_hidden()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.terminal_focus.focus(window, cx);
-                    cx.notify();
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        this.terminal_focus.focus(window, cx);
+                        let (view_row, col) = this.pixel_to_terminal_cell(event.position);
+                        if event.click_count >= 3 {
+                            this.is_selecting_terminal = false;
+                            this.selection_origin_px = None;
+                            this.select_terminal_line_at(view_row, cx);
+                        } else if event.click_count == 2 {
+                            this.is_selecting_terminal = false;
+                            this.selection_origin_px = None;
+                            this.select_terminal_word_at(view_row, col, cx);
+                        } else if event.modifiers.shift {
+                            this.is_selecting_terminal = true;
+                            this.selection_origin_px = Some(event.position);
+                            this.extend_terminal_selection_at(view_row, col, true, cx);
+                        } else {
+                            this.is_selecting_terminal = true;
+                            this.selection_origin_px = Some(event.position);
+                            this.begin_terminal_selection_at(view_row, col, cx);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    if !this.is_selecting_terminal {
+                        return;
+                    }
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        this.is_selecting_terminal = false;
+                        this.selection_origin_px = None;
+                        return;
+                    }
+                    let dragged_past_threshold =
+                        this.selection_origin_px.is_some_and(|origin| {
+                            let dx = (event.position.x - origin.x).as_f32();
+                            let dy = (event.position.y - origin.y).as_f32();
+                            (dx * dx + dy * dy) >= 25.0
+                        });
+                    let (view_row, col) = this.pixel_to_terminal_cell(event.position);
+                    this.extend_terminal_selection_at(
+                        view_row,
+                        col,
+                        dragged_past_threshold,
+                        cx,
+                    );
                 }))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, _cx| {
+                        this.is_selecting_terminal = false;
+                        this.selection_origin_px = None;
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        this.terminal_focus.focus(window, cx);
+                        this.is_selecting_terminal = false;
+                        this.selection_origin_px = None;
+                        if this.active_tab_has_selection() {
+                            this.copy_terminal_selection(true, window, cx);
+                        } else {
+                            this.paste_from_clipboard(cx);
+                        }
+                    }),
+                )
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if this.host_modal.is_some() || this.group_modal.is_some() {
                         return;
                     }
-                    if event.keystroke.modifiers.control
-                        && !event.keystroke.modifiers.alt
-                        && event.keystroke.key == "v"
+                    let ks = &event.keystroke;
+                    let key = ks.key.as_str();
+                    let ctrl = ks.modifiers.control;
+                    let shift = ks.modifiers.shift;
+                    let alt = ks.modifiers.alt;
+
+                    // 1. Explicit Copy shortcuts: Ctrl+Shift+C or Ctrl+Insert
+                    if (ctrl && shift && !alt && key.eq_ignore_ascii_case("c"))
+                        || (ctrl && !shift && !alt && key == "insert")
+                    {
+                        this.copy_terminal_selection(true, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+
+                    // 2. Smart Ctrl+C: copy active selection if present; otherwise send SIGINT (\x03)
+                    if ctrl && !shift && !alt && key == "c" && this.active_tab_has_selection() {
+                        this.copy_terminal_selection(true, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+
+                    // 3. Explicit Paste shortcuts: Ctrl+Shift+V or Shift+Insert (works everywhere, including vim)
+                    if (ctrl && shift && !alt && key.eq_ignore_ascii_case("v"))
+                        || (!ctrl && shift && !alt && key == "insert")
                     {
                         this.paste_from_clipboard(cx);
                         cx.stop_propagation();
                         return;
                     }
+
+                    // 4. Smart Ctrl+V: paste in normal shell; pass 0x16 through to vim/TUI in ALT_SCREEN!
+                    if ctrl && !shift && !alt && key == "v" {
+                        let in_alt_screen = this
+                            .active_tab()
+                            .map(|t| t.alt_screen_mode())
+                            .unwrap_or(false);
+                        if !in_alt_screen {
+                            this.paste_from_clipboard(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+
                     let app_cursor = this
                         .active_tab()
                         .map(|t| t.app_cursor_mode())
                         .unwrap_or(false);
-                    if let Some(bytes) = encode_keystroke_to_vt(&event.keystroke, app_cursor) {
+                    if let Some(bytes) = encode_keystroke_to_vt(ks, app_cursor) {
                         this.send_bytes_to_active_tab(&bytes, cx);
                         cx.stop_propagation();
                     }
@@ -403,7 +629,19 @@ pub fn render_terminal_pane(
                         this.scroll_active_terminal(lines_delta, cx);
                     }
                 }))
-                .child(v_flex().size_full().children(row_elements)),
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(div().absolute().inset_0().child(viewport_probe))
+                        .child(
+                            v_flex()
+                                .absolute()
+                                .inset_0()
+                                .overflow_hidden()
+                                .children(row_elements),
+                        ),
+                ),
         )
         // Optional Quick Command bar
         .when(show_quick, |this| {

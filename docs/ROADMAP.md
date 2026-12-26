@@ -3,7 +3,7 @@
 ## Phase 0 — 立项与架构原型基线（当前已完成）
 
 - [x] 建立 `D:\snshell-rs` Cargo Workspace 七层解耦工程结构（Edition 2024）
-- [x] 打通纯 Rust 编译链路（`gpui-kit 1.1.0` + `nordisk-russh` + `alacritty_terminal` + `portable-pty`）
+- [x] 打通纯 Rust 编译链路（`gpui-kit 1.1.0` + `nordisk-russh` + `alacritty_terminal`）
 - [x] 完成主机资产、会话状态、SFTP 目录/传输队列、无 Agent `/proc` 解析核心模型与单元测试
 - [x] 交付可编译运行的 FinalShell 经典四区联动 GPUI Kit 桌面工作台原型窗口（支持可拖拽分屏、多标签管理、动态遥测仪表盘、终端交互与 SFTP 路径跟随、暗色/浅色主题切换）
 
@@ -13,8 +13,7 @@
 
 - [x] **高对比度清晰色板与 CJK 字号重调**：升级为 WCAG AA/AAA 级高对比 Arc 悬浮圆角画布色板（`13px~14px` 清晰字号与鲜明激活胶囊边框）
 - [x] **真实 GPUI × `alacritty_terminal` VTE 字符网格渲染器**：支持 24-bit TrueColor / 256 色 / ANSI 高对比色表、粗体与反色、实时块状光标、10,000 行鼠标滚轮历史回溯、全套 VT 按键映射（方向键/`APP_CURSOR`、`Ctrl+C/D/L/Z`、Tab 补全、Bracketed Paste 剪贴板粘贴）
-- [x] **本地真实 Windows ConPTY 终端闭环**：启动即直连本地真实 `powershell.exe`（`portable-pty` 独立读写线程 + 30ms 按需脏帧唤醒，空闲零重绘）
-- [x] **远程真实 `russh` SSHv2 异步连接与 `/proc` 实时采集闭环**：支持密码与私钥认证、同连接复用后台 `REMOTE_PROBE_SCRIPT` 探针定时采集远端 CPU/内存/负载/网卡上下行/磁盘微指标，以及可视化「新建 / 编辑 SSH 主机」弹窗与 `.snshell/config.json` 本地持久化
+- [x] **远程真实 `russh` SSHv2 异步连接与 `/proc` 实时采集闭环**：支持密码与私钥（含口令）认证、同连接复用后台 `REMOTE_PROBE_SCRIPT` 探针定时采集远端 CPU/内存/负载/网卡上下行/磁盘微指标，以及可视化「新建 / 编辑 SSH 主机」弹窗与 `.snshell/config.json` 本地持久化
 
 ---
 

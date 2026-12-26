@@ -38,8 +38,15 @@ fn build_host_menu_popover(
             let _ = entity_for_open.update(cx, |this, cx| {
                 if *open {
                     this.open_host_menu_id = Some(menu_open_host_id.clone());
-                } else if this.open_host_menu_id.as_deref() == Some(menu_open_host_id.as_str()) {
-                    this.open_host_menu_id = None;
+                    this.confirming_delete_host_id = None;
+                } else {
+                    if this.open_host_menu_id.as_deref() == Some(menu_open_host_id.as_str()) {
+                        this.open_host_menu_id = None;
+                    }
+                    if this.confirming_delete_host_id.as_deref() == Some(menu_open_host_id.as_str())
+                    {
+                        this.confirming_delete_host_id = None;
+                    }
                 }
                 cx.notify();
             });
@@ -52,20 +59,33 @@ fn build_host_menu_popover(
                 .icon(IconName::EllipsisVertical),
         )
         .content(move |_state, _window, pop_cx| {
+            let is_confirming_del = entity_for_content
+                .upgrade()
+                .map(|ent| {
+                    ent.read(pop_cx).confirming_delete_host_id.as_deref()
+                        == Some(menu_host_id.as_str())
+                })
+                .unwrap_or(false);
+
             let hid_settings = menu_host_id.clone();
             let hid_connect = menu_host_id.clone();
             let hid_copy = menu_host_id.clone();
-            let hid_delete = menu_host_id.clone();
+            let hid_ask_del = menu_host_id.clone();
+            let hid_confirm_del = menu_host_id.clone();
 
             let ent_settings = entity_for_content.clone();
             let ent_connect = entity_for_content.clone();
             let ent_copy = entity_for_content.clone();
-            let ent_delete = entity_for_content.clone();
+            let ent_ask_del = entity_for_content.clone();
+            let ent_cancel_del = entity_for_content.clone();
+            let ent_confirm_del = entity_for_content.clone();
 
             let pop_handle_1 = pop_cx.entity().downgrade();
             let pop_handle_2 = pop_cx.entity().downgrade();
             let pop_handle_3 = pop_cx.entity().downgrade();
-            let pop_handle_4 = pop_cx.entity().downgrade();
+            let pop_handle_ask = pop_cx.entity().downgrade();
+            let pop_handle_cancel = pop_cx.entity().downgrade();
+            let pop_handle_confirm = pop_cx.entity().downgrade();
 
             let menu_item =
                 |id: String, icon: IconName, label: &'static str, text_color: Hsla, icon_color: Hsla| {
@@ -90,7 +110,7 @@ fn build_host_menu_popover(
             v_flex()
                 .id(SharedString::from(format!("host-menu-card-{hid_settings}")))
                 .occlude()
-                .w(px(148.))
+                .w(if is_confirming_del { px(176.) } else { px(148.) })
                 .p_1()
                 .gap_0p5()
                 .rounded(px(8.))
@@ -115,6 +135,7 @@ fn build_host_menu_popover(
                         let _ = pop_handle_1.update(cx, |s, cx| s.dismiss(window, cx));
                         let _ = ent_settings.update(cx, |this, cx| {
                             this.open_host_menu_id = None;
+                            this.confirming_delete_host_id = None;
                             this.open_edit_host_modal(&hid_settings, window, cx);
                         });
                     }),
@@ -141,6 +162,7 @@ fn build_host_menu_popover(
                         let _ = pop_handle_2.update(cx, |s, cx| s.dismiss(window, cx));
                         let _ = ent_connect.update(cx, |this, cx| {
                             this.open_host_menu_id = None;
+                            this.confirming_delete_host_id = None;
                             if is_connected && !is_demo {
                                 this.reconnect_ssh_tab(&hid_connect, window, cx);
                             } else {
@@ -163,6 +185,7 @@ fn build_host_menu_popover(
                         let _ = pop_handle_3.update(cx, |s, cx| s.dismiss(window, cx));
                         let _ = ent_copy.update(cx, |this, cx| {
                             this.open_host_menu_id = None;
+                            this.confirming_delete_host_id = None;
                             this.copy_host_ssh_command(&hid_copy, cx);
                             cx.notify();
                         });
@@ -170,24 +193,83 @@ fn build_host_menu_popover(
                 )
                 // Divider
                 .child(div().h(px(1.)).my_1().mx_1().bg(pal.subtle_line))
-                // 4th menu item: 删除主机
-                .child(
-                    menu_item(
-                        format!("hm-delete-{hid_delete}"),
-                        IconName::Close,
-                        "删除主机",
-                        pal.danger,
-                        pal.danger,
+                // 4th menu item: 删除主机 (2-step inline confirmation)
+                .when(!is_confirming_del, |this| {
+                    this.child(
+                        menu_item(
+                            format!("hm-delete-{hid_ask_del}"),
+                            IconName::Close,
+                            "删除主机",
+                            pal.danger,
+                            pal.danger,
+                        )
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = ent_ask_del.update(cx, |this, cx| {
+                                this.confirming_delete_host_id = Some(hid_ask_del.clone());
+                                cx.notify();
+                            });
+                            let _ = pop_handle_ask.update(cx, |_, cx| cx.notify());
+                        }),
                     )
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        let _ = pop_handle_4.update(cx, |s, cx| s.dismiss(window, cx));
-                        let _ = ent_delete.update(cx, |this, cx| {
-                            this.open_host_menu_id = None;
-                            this.delete_host(&hid_delete, window, cx);
-                        });
-                    }),
-                )
+                })
+                .when(is_confirming_del, |this| {
+                    this.child(
+                        v_flex()
+                            .p_1p5()
+                            .gap_1p5()
+                            .rounded(px(6.))
+                            .bg(pal.field_bg)
+                            .border_1()
+                            .border_color(pal.subtle_line)
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.danger)
+                                    .child("确认永久删除该主机？"),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_end()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "hm-del-cancel-{hid_confirm_del}"
+                                        )))
+                                        .xsmall()
+                                        .secondary()
+                                        .label("取消")
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = ent_cancel_del.update(cx, |this, cx| {
+                                                this.confirming_delete_host_id = None;
+                                                cx.notify();
+                                            });
+                                            let _ =
+                                                pop_handle_cancel.update(cx, |_, cx| cx.notify());
+                                        }),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "hm-del-ok-{hid_confirm_del}"
+                                        )))
+                                        .xsmall()
+                                        .danger()
+                                        .label("确认删除")
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            let _ = pop_handle_confirm
+                                                .update(cx, |s, cx| s.dismiss(window, cx));
+                                            let _ = ent_confirm_del.update(cx, |this, cx| {
+                                                this.open_host_menu_id = None;
+                                                this.confirming_delete_host_id = None;
+                                                this.delete_host(&hid_confirm_del, window, cx);
+                                            });
+                                        }),
+                                    ),
+                            ),
+                    )
+                })
         })
 }
 
@@ -325,17 +407,15 @@ pub fn render_host_panel(
 ) -> AnyElement {
     let active_host_id = workbench
         .active_tab()
-        .and_then(|tab| match &tab.descriptor.kind {
-            SessionKind::SshRemote { host_id } => Some(host_id.as_str()),
-            SessionKind::LocalShell { .. } => None,
+        .map(|tab| match &tab.descriptor.kind {
+            SessionKind::SshRemote { host_id } => host_id.as_str(),
         });
 
     let open_host_ids: HashSet<&str> = workbench
         .tabs
         .iter()
-        .filter_map(|t| match &t.descriptor.kind {
-            SessionKind::SshRemote { host_id } => Some(host_id.as_str()),
-            SessionKind::LocalShell { .. } => None,
+        .map(|t| match &t.descriptor.kind {
+            SessionKind::SshRemote { host_id } => host_id.as_str(),
         })
         .collect();
 

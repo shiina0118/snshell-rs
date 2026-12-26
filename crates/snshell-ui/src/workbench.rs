@@ -1,7 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Theme, ThemeMode, TitleBar,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Theme, ThemeMode,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{InputEvent, InputState},
@@ -26,7 +29,7 @@ use crate::{
     monitor_panel::render_micro_status_bar,
     palette::ArcPalette,
     sftp_panel::render_sftp_drawer,
-    terminal_view::render_terminal_pane,
+    terminal_view::{TerminalViewportMetrics, render_terminal_pane},
 };
 
 actions!(
@@ -66,12 +69,12 @@ pub struct SessionTabState {
 }
 
 impl SessionTabState {
-    pub fn from_host(host: &HostProfile, tick: u64) -> Self {
+    pub fn from_host(host: &HostProfile, cols: u16, rows: u16, tick: u64) -> Self {
         let initial_dir = host.default_remote_dir.clone();
         let sftp_entries = VirtualRemoteFs::list_dir(&initial_dir);
 
         if !host.is_demo {
-            let live = LiveSshSession::connect(host.clone(), 118, 30);
+            let live = LiveSshSession::connect(host.clone(), cols, rows);
             return Self {
                 descriptor: SessionDescriptor {
                     id: SessionId::new(),
@@ -96,7 +99,7 @@ impl SessionTabState {
         }
 
         // Sample demo host with crisp ANSI VTE greeting + interactive sandbox echo
-        let term = SharedTerminalState::new(118, 30);
+        let term = SharedTerminalState::new(cols, rows);
         let banner = format!(
             "\x1b[1;36m● {}\x1b[0m ({}) · {}\r\n\
              \x1b[90m当前为内置示例主机沙箱。点击右上角「填写凭据并真实连接」或左侧 `+` 号即可发起真实 russh SSH 连接。\x1b[0m\r\n\r\n\
@@ -144,6 +147,34 @@ impl SessionTabState {
         }
     }
 
+    pub fn dimensions(&self) -> (u16, u16) {
+        self.shared_terminal()
+            .engine
+            .lock()
+            .map(|e| e.dimensions())
+            .unwrap_or((118, 30))
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        match &mut self.backend {
+            SessionBackend::LiveSsh { session, .. } => {
+                session.resize(cols, rows);
+            }
+            SessionBackend::DemoSandbox { term, .. } => {
+                let mut changed = false;
+                if let Ok(mut eng) = term.engine.lock()
+                    && eng.dimensions() != (cols, rows)
+                {
+                    eng.resize(cols, rows);
+                    changed = true;
+                }
+                if changed {
+                    term.bump_revision();
+                }
+            }
+        }
+    }
+
     pub fn app_cursor_mode(&self) -> bool {
         self.shared_terminal()
             .engine
@@ -160,6 +191,22 @@ impl SessionTabState {
             .unwrap_or(false)
     }
 
+    pub fn alt_screen_mode(&self) -> bool {
+        self.shared_terminal()
+            .engine
+            .lock()
+            .map(|e| e.alt_screen_mode())
+            .unwrap_or(false)
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.shared_terminal()
+            .engine
+            .lock()
+            .map(|e| e.has_selection())
+            .unwrap_or(false)
+    }
+
     pub fn render_vte_snapshot(&self, is_dark: bool) -> TerminalRenderSnapshot {
         self.shared_terminal()
             .engine
@@ -170,6 +217,7 @@ impl SessionTabState {
                 display_offset: 0,
                 title: None,
                 detected_cwd: None,
+                has_selection: false,
             })
     }
 
@@ -269,6 +317,11 @@ pub struct SnShellWorkbench {
     pub hovered_group_id: Option<String>,
     pub hovered_host_id: Option<String>,
     pub open_host_menu_id: Option<String>,
+    pub confirming_delete_host_id: Option<String>,
+    pub viewport_metrics: Arc<Mutex<TerminalViewportMetrics>>,
+    pub is_selecting_terminal: bool,
+    pub selection_origin_px: Option<Point<Pixels>>,
+    pub clipboard_feedback: Option<(String, Instant)>,
     pub terminal_focus: FocusHandle,
     pub host_modal: Option<HostEditorModal>,
     pub group_modal: Option<GroupEditorModal>,
@@ -300,7 +353,7 @@ impl SnShellWorkbench {
             }
         });
 
-        // Launch directly onto the Quick-Launch & Recent Connections dashboard (no unwanted local PowerShell tab)
+        // Launch directly onto the Quick-Launch & Recent SSH Connections dashboard
         let tabs = Vec::new();
 
         // High-frequency 30ms VTE dirty-revision watcher (zero redraws when terminal output is idle!)
@@ -346,6 +399,11 @@ impl SnShellWorkbench {
             hovered_group_id: None,
             hovered_host_id: None,
             open_host_menu_id: None,
+            confirming_delete_host_id: None,
+            viewport_metrics: Arc::new(Mutex::new(TerminalViewportMetrics::default())),
+            is_selecting_terminal: false,
+            selection_origin_px: None,
+            clipboard_feedback: None,
             terminal_focus,
             host_modal: None,
             group_modal: None,
@@ -389,14 +447,10 @@ impl SnShellWorkbench {
             window,
             cx,
         );
-        let focus = modal.secret_input.read(cx).focus_handle(cx);
-        focus.focus(window, cx);
-        self.group_modal = None;
-        self.open_host_menu_id = None;
-        self.host_modal = Some(modal);
+        let focus = modal.password_input.read(cx).focus_handle(cx);
         self.quick_connect_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        cx.notify();
+        self.activate_host_modal(modal, focus, window, cx);
     }
 
     fn poll_live_terminal_updates(&mut self, cx: &mut Context<Self>) {
@@ -439,10 +493,186 @@ impl SnShellWorkbench {
         }
     }
 
+    pub fn current_viewport_grid_size(&self) -> (u16, u16) {
+        self.viewport_metrics
+            .lock()
+            .map(|m| (m.cols, m.rows))
+            .unwrap_or((118, 30))
+    }
+
+    pub fn apply_terminal_viewport_resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if tab.dimensions() != (cols, rows) {
+                tab.resize(cols, rows);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn pixel_to_terminal_cell(&self, pos: Point<Pixels>) -> (usize, usize) {
+        let metrics = self
+            .viewport_metrics
+            .lock()
+            .map(|m| *m)
+            .unwrap_or_default();
+        let rel_x = (pos.x - metrics.bounds.origin.x).as_f32().max(0.0);
+        let rel_y = (pos.y - metrics.bounds.origin.y).as_f32().max(0.0);
+        let col = ((rel_x / metrics.cell_width.max(2.0)).floor() as usize)
+            .min(metrics.cols.saturating_sub(1) as usize);
+        let row = ((rel_y / metrics.cell_height.max(4.0)).floor() as usize)
+            .min(metrics.rows.saturating_sub(1) as usize);
+        (row, col)
+    }
+
+    pub fn active_tab_has_selection(&self) -> bool {
+        self.active_tab().is_some_and(|t| t.has_selection())
+    }
+
+    pub fn begin_terminal_selection_at(
+        &mut self,
+        view_row: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab() {
+            let mut changed = false;
+            if let Ok(mut eng) = tab.shared_terminal().engine.lock() {
+                changed = eng.begin_selection(view_row, col);
+            }
+            if changed {
+                tab.shared_terminal().bump_revision();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn extend_terminal_selection_at(
+        &mut self,
+        view_row: usize,
+        col: usize,
+        allow_single_cell: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab() {
+            let mut changed = false;
+            if let Ok(mut eng) = tab.shared_terminal().engine.lock() {
+                changed = eng.extend_selection(view_row, col, allow_single_cell);
+            }
+            if changed {
+                tab.shared_terminal().bump_revision();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn select_terminal_word_at(
+        &mut self,
+        view_row: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab() {
+            let mut changed = false;
+            if let Ok(mut eng) = tab.shared_terminal().engine.lock() {
+                changed = eng.select_word_at(view_row, col);
+            }
+            if changed {
+                tab.shared_terminal().bump_revision();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn select_terminal_line_at(&mut self, view_row: usize, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab() {
+            let mut changed = false;
+            if let Ok(mut eng) = tab.shared_terminal().engine.lock() {
+                changed = eng.select_line_at(view_row);
+            }
+            if changed {
+                tab.shared_terminal().bump_revision();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn copy_terminal_selection(
+        &mut self,
+        clear_after: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let extracted = tab.shared_terminal().engine.lock().ok().and_then(|mut eng| {
+            let text = eng.selected_text();
+            if text.is_some() && clear_after {
+                eng.clear_selection();
+            }
+            text
+        });
+        let Some(text) = extracted else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if clear_after {
+            tab.shared_terminal().bump_revision();
+        }
+        self.show_clipboard_feedback("已复制选中内容", cx);
+        true
+    }
+
+    pub fn active_clipboard_feedback(&self) -> Option<&str> {
+        self.clipboard_feedback.as_ref().and_then(|(msg, ts)| {
+            if ts.elapsed() < Duration::from_millis(1800) {
+                Some(msg.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn show_clipboard_feedback(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        let stamp = Instant::now();
+        self.clipboard_feedback = Some((msg.into(), stamp));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1850))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .clipboard_feedback
+                    .as_ref()
+                    .is_some_and(|(_, t)| *t == stamp)
+                {
+                    this.clipboard_feedback = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn send_bytes_to_active_tab(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         if let Some(ix) = self.active_tab_ix
             && let Some(tab) = self.tabs.get_mut(ix)
         {
+            if let Ok(mut eng) = tab.shared_terminal().engine.lock()
+                && eng.clear_selection()
+            {
+                tab.shared_terminal().bump_revision();
+            }
             if let Some(new_cwd) = tab.send_input(bytes)
                 && tab.descriptor.follow_terminal_cwd
             {
@@ -487,11 +717,25 @@ impl SnShellWorkbench {
         }
     }
 
+    pub fn scroll_active_terminal_to_bottom(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.active_tab_ix
+            && let Some(tab) = self.tabs.get(ix)
+        {
+            if let Ok(mut eng) = tab.shared_terminal().engine.lock() {
+                eng.scroll_to_bottom();
+            }
+            tab.shared_terminal().bump_revision();
+            cx.notify();
+        }
+    }
+
     pub fn open_or_focus_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(existing_ix) = self.tabs.iter().position(|tab| {
             matches!(&tab.descriptor.kind, SessionKind::SshRemote { host_id: id } if id == host_id)
         }) {
             self.active_tab_ix = Some(existing_ix);
+            let (cols, rows) = self.current_viewport_grid_size();
+            self.tabs[existing_ix].resize(cols, rows);
             self.config.inventory.record_recent_host(host_id);
             let _ = self.config.save_default();
             self.terminal_focus.focus(window, cx);
@@ -500,8 +744,13 @@ impl SnShellWorkbench {
         }
 
         if let Some(profile) = self.config.inventory.find_host(host_id).cloned() {
-            self.tabs
-                .push(SessionTabState::from_host(&profile, self.sample_tick));
+            let (cols, rows) = self.current_viewport_grid_size();
+            self.tabs.push(SessionTabState::from_host(
+                &profile,
+                cols,
+                rows,
+                self.sample_tick,
+            ));
             self.active_tab_ix = Some(self.tabs.len() - 1);
             self.config.inventory.record_recent_host(host_id);
             let _ = self.config.save_default();
@@ -514,14 +763,15 @@ impl SnShellWorkbench {
         let Some(profile) = self.config.inventory.find_host(host_id).cloned() else {
             return;
         };
+        let (cols, rows) = self.current_viewport_grid_size();
         if let Some(ix) = self.tabs.iter().position(|tab| {
             matches!(&tab.descriptor.kind, SessionKind::SshRemote { host_id: id } if id == host_id)
         }) {
-            self.tabs[ix] = SessionTabState::from_host(&profile, self.sample_tick);
+            self.tabs[ix] = SessionTabState::from_host(&profile, cols, rows, self.sample_tick);
             self.active_tab_ix = Some(ix);
         } else {
             self.tabs
-                .push(SessionTabState::from_host(&profile, self.sample_tick));
+                .push(SessionTabState::from_host(&profile, cols, rows, self.sample_tick));
             self.active_tab_ix = Some(self.tabs.len() - 1);
         }
         self.config.inventory.record_recent_host(host_id);
@@ -530,7 +780,7 @@ impl SnShellWorkbench {
         cx.notify();
     }
 
-    pub fn copy_host_ssh_command(&self, host_id: &str, cx: &mut Context<Self>) {
+    pub fn copy_host_ssh_command(&mut self, host_id: &str, cx: &mut Context<Self>) {
         if let Some(host) = self.config.inventory.find_host(host_id) {
             let cmd = if host.port == 22 {
                 format!("ssh {}@{}", host.username, host.host)
@@ -538,17 +788,54 @@ impl SnShellWorkbench {
                 format!("ssh -p {} {}@{}", host.port, host.username, host.host)
             };
             cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+            self.show_clipboard_feedback("已复制 SSH 命令", cx);
         }
+    }
+
+    fn activate_host_modal(
+        &mut self,
+        mut modal: HostEditorModal,
+        initial_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let submit_fields = [
+            modal.name_input.clone(),
+            modal.host_input.clone(),
+            modal.port_input.clone(),
+            modal.user_input.clone(),
+            modal.password_input.clone(),
+            modal.key_path_input.clone(),
+            modal.passphrase_input.clone(),
+            modal.remote_dir_input.clone(),
+        ];
+        let mut subs = Vec::with_capacity(submit_fields.len() + 1);
+        for field in &submit_fields {
+            subs.push(cx.subscribe_in(field, window, |this, _, ev, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_host_modal_and_connect(window, cx);
+                }
+            }));
+        }
+        subs.push(cx.subscribe(&modal.inline_group_input, |this, _, ev, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.commit_inline_group_action(cx);
+            }
+        }));
+        modal._subscriptions = subs;
+
+        initial_focus.focus(window, cx);
+        self.group_modal = None;
+        self.open_host_menu_id = None;
+        self.confirming_delete_host_id = None;
+        self.host_modal = Some(modal);
+        cx.notify();
     }
 
     pub fn open_new_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let modal = HostEditorModal::new_blank(UNGROUPED_GROUP_ID.to_string(), window, cx);
         let focus = modal.host_input.read(cx).focus_handle(cx);
-        focus.focus(window, cx);
-        self.group_modal = None;
-        self.open_host_menu_id = None;
-        self.host_modal = Some(modal);
-        cx.notify();
+        self.activate_host_modal(modal, focus, window, cx);
     }
 
     pub fn open_edit_host_modal(
@@ -559,13 +846,42 @@ impl SnShellWorkbench {
     ) {
         if let Some(profile) = self.config.inventory.find_host(host_id).cloned() {
             let modal = HostEditorModal::from_existing(&profile, window, cx);
-            let focus = modal.secret_input.read(cx).focus_handle(cx);
-            focus.focus(window, cx);
-            self.group_modal = None;
-            self.open_host_menu_id = None;
-            self.host_modal = Some(modal);
-            cx.notify();
+            let focus = if modal.use_private_key {
+                modal.key_path_input.read(cx).focus_handle(cx)
+            } else {
+                modal.password_input.read(cx).focus_handle(cx)
+            };
+            self.activate_host_modal(modal, focus, window, cx);
         }
+    }
+
+    pub fn browse_private_key_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 SSH 私钥文件".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(selected_path) = paths.into_iter().next()
+            {
+                let path_str = selected_path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(modal) = &mut this.host_modal {
+                        modal.use_private_key = true;
+                        modal.validation_error = None;
+                        modal.key_path_input.update(cx, |s, cx| {
+                            s.set_value(path_str, window, cx);
+                        });
+                        let fh = modal.passphrase_input.read(cx).focus_handle(cx);
+                        fh.focus(window, cx);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn close_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -584,17 +900,22 @@ impl SnShellWorkbench {
         let host_addr = modal.host_input.read(cx).value().trim().to_string();
         if host_addr.is_empty() {
             modal.validation_error = Some("请填写服务器 IP 或域名".into());
+            let fh = modal.host_input.read(cx).focus_handle(cx);
+            fh.focus(window, cx);
             cx.notify();
             return;
         }
 
-        let port: u16 = modal
-            .port_input
-            .read(cx)
-            .value()
-            .trim()
-            .parse()
-            .unwrap_or(22);
+        let port: u16 = match modal.port_input.read(cx).value().trim().parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                modal.validation_error = Some("请填写有效的 SSH 端口号 (1~65535)".into());
+                let fh = modal.port_input.read(cx).focus_handle(cx);
+                fh.focus(window, cx);
+                cx.notify();
+                return;
+            }
+        };
         let username = {
             let u = modal.user_input.read(cx).value().trim().to_string();
             if u.is_empty() { "root".into() } else { u }
@@ -607,25 +928,37 @@ impl SnShellWorkbench {
             let d = modal.remote_dir_input.read(cx).value().trim().to_string();
             if d.is_empty() { "/root".into() } else { d }
         };
-        let secret = modal.secret_input.read(cx).value().to_string();
-        if secret.trim().is_empty() {
-            modal.validation_error = Some(if modal.use_private_key {
-                "请填写私钥文件路径".into()
-            } else {
-                "请填写 SSH 登录密码".into()
-            });
-            cx.notify();
-            return;
-        }
 
         let auth = if modal.use_private_key {
+            let key_path = modal.key_path_input.read(cx).value().trim().to_string();
+            if key_path.is_empty() {
+                modal.validation_error = Some("请填写或浏览选择私钥文件路径".into());
+                let fh = modal.key_path_input.read(cx).focus_handle(cx);
+                fh.focus(window, cx);
+                cx.notify();
+                return;
+            }
+            let raw_pass = modal.passphrase_input.read(cx).value().to_string();
+            let passphrase = if raw_pass.is_empty() {
+                None
+            } else {
+                Some(raw_pass)
+            };
             AuthMethod::PrivateKey {
-                key_path: secret.trim().to_string(),
-                passphrase: None,
+                key_path,
+                passphrase,
             }
         } else {
+            let password = modal.password_input.read(cx).value().to_string();
+            if password.trim().is_empty() {
+                modal.validation_error = Some("请填写 SSH 登录密码".into());
+                let fh = modal.password_input.read(cx).focus_handle(cx);
+                fh.focus(window, cx);
+                cx.notify();
+                return;
+            }
             AuthMethod::Password {
-                password: secret,
+                password,
                 remember: true,
             }
         };
@@ -676,6 +1009,9 @@ impl SnShellWorkbench {
         if self.open_host_menu_id.as_deref() == Some(host_id) {
             self.open_host_menu_id = None;
         }
+        if self.confirming_delete_host_id.as_deref() == Some(host_id) {
+            self.confirming_delete_host_id = None;
+        }
         if let Some(ix) = self.tabs.iter().position(|tab| {
             matches!(&tab.descriptor.kind, SessionKind::SshRemote { host_id: id } if id == host_id)
         }) {
@@ -687,14 +1023,39 @@ impl SnShellWorkbench {
         cx.notify();
     }
 
-    pub fn open_new_group_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let modal = GroupEditorModal::new_blank(window, cx);
-        let focus = modal.name_input.read(cx).focus_handle(cx);
-        focus.focus(window, cx);
+    fn activate_group_modal(
+        &mut self,
+        mut modal: GroupEditorModal,
+        focus_name: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub_name = cx.subscribe_in(&modal.name_input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.save_group_modal(window, cx);
+            }
+        });
+        let sub_desc = cx.subscribe_in(&modal.desc_input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.save_group_modal(window, cx);
+            }
+        });
+        modal._subscriptions = vec![sub_name, sub_desc];
+
+        if focus_name {
+            let focus = modal.name_input.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        }
         self.host_modal = None;
         self.open_host_menu_id = None;
+        self.confirming_delete_host_id = None;
         self.group_modal = Some(modal);
         cx.notify();
+    }
+
+    pub fn open_new_group_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let modal = GroupEditorModal::new_blank(window, cx);
+        self.activate_group_modal(modal, true, window, cx);
     }
 
     pub fn open_edit_group_modal(
@@ -706,14 +1067,7 @@ impl SnShellWorkbench {
     ) {
         if let Some(grp) = self.config.inventory.find_group(group_id).cloned() {
             let modal = GroupEditorModal::from_existing(&grp, confirm_delete, window, cx);
-            if !confirm_delete {
-                let focus = modal.name_input.read(cx).focus_handle(cx);
-                focus.focus(window, cx);
-            }
-            self.host_modal = None;
-            self.open_host_menu_id = None;
-            self.group_modal = Some(modal);
-            cx.notify();
+            self.activate_group_modal(modal, !confirm_delete, window, cx);
         }
     }
 
@@ -798,6 +1152,9 @@ impl SnShellWorkbench {
                 }
                 if self.open_host_menu_id.as_deref() == Some(hid.as_str()) {
                     self.open_host_menu_id = None;
+                }
+                if self.confirming_delete_host_id.as_deref() == Some(hid.as_str()) {
+                    self.confirming_delete_host_id = None;
                 }
                 if let Some(ix) = self.tabs.iter().position(|tab| {
                     matches!(&tab.descriptor.kind, SessionKind::SshRemote { host_id: id } if id == &hid)
@@ -959,16 +1316,17 @@ impl Render for SnShellWorkbench {
                 let state = tab.current_connection_state();
                 let dot_color = if !state.is_online() && !state.is_connecting() {
                     pal.danger
+                } else if state.is_connecting() {
+                    pal.amber
                 } else {
-                    match tab.descriptor.kind {
-                        SessionKind::SshRemote { .. } => pal.emerald,
-                        SessionKind::LocalShell { .. } => pal.accent,
-                    }
+                    pal.emerald
                 };
 
                 h_flex()
                     .id(SharedString::from(format!("arc-pill-tab-{ix}")))
+                    .occlude()
                     .cursor_pointer()
+                    .flex_none()
                     .h(px(28.))
                     .pl_2p5()
                     .pr(px(6.))
@@ -992,6 +1350,7 @@ impl Render for SnShellWorkbench {
                     }))
                     .child(
                         div()
+                            .flex_none()
                             .w(px(6.5))
                             .h(px(6.5))
                             .rounded(px(99.))
@@ -999,6 +1358,8 @@ impl Render for SnShellWorkbench {
                     )
                     .child(
                         div()
+                            .max_w(px(160.))
+                            .truncate()
                             .text_size(px(13.))
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
@@ -1015,6 +1376,8 @@ impl Render for SnShellWorkbench {
                     .child(
                         div()
                             .id(SharedString::from(format!("arc-tab-close-{ix}")))
+                            .occlude()
+                            .flex_none()
                             .w(px(18.))
                             .h(px(18.))
                             .rounded(px(4.))
@@ -1036,128 +1399,223 @@ impl Render for SnShellWorkbench {
             })
             .collect();
 
-        let top_bar = TitleBar::new().bg(pal.shell_bg).border_b_0().child(
-            h_flex()
-                .w_full()
-                .pr_2()
-                .justify_between()
+        let is_maximized = window.is_maximized();
+        let is_windows = cfg!(target_os = "windows");
+
+        let win_ctrl_btn = |id: &'static str,
+                            icon: IconName,
+                            area: WindowControlArea,
+                            is_close: bool| {
+            let hover_bg = if is_close {
+                hsla(0.0, 0.78, 0.52, 1.0)
+            } else {
+                pal.pill_hover
+            };
+            let active_bg = if is_close {
+                hsla(0.0, 0.78, 0.44, 1.0)
+            } else {
+                pal.pill_active
+            };
+            let hover_fg = if is_close {
+                gpui_kit::white()
+            } else {
+                pal.ink_primary
+            };
+
+            div()
+                .id(id)
+                .occlude()
+                .w(px(28.))
+                .h(px(28.))
+                .rounded(px(7.))
+                .flex_none()
+                .flex()
                 .items_center()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            Button::new("arc-btn-sidebar")
-                                .xsmall()
-                                .ghost()
-                                .tooltip("切换主机侧栏 (Ctrl+B)")
-                                .icon(if show_hosts {
-                                    IconName::PanelLeftClose
-                                } else {
-                                    IconName::PanelLeftOpen
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.layout.show_host_sidebar =
-                                        !this.config.layout.show_host_sidebar;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            h_flex()
-                                .id("arc-brand-home")
-                                .cursor_pointer()
-                                .h(px(28.))
-                                .px_2()
-                                .rounded(px(7.))
-                                .border_1()
-                                .border_color(if is_home_active {
-                                    pal.pill_active_border
-                                } else {
-                                    gpui_kit::transparent_white()
-                                })
-                                .items_center()
-                                .gap_1p5()
-                                .when(is_home_active, |d| d.bg(pal.pill_active))
-                                .when(!is_home_active, |d| {
-                                    d.hover(move |s| s.bg(pal.pill_hover))
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_home_dashboard(cx);
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(pal.ink_primary)
-                                        .child("snshell"),
+                .justify_center()
+                .text_color(pal.ink_secondary)
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .active(move |s| s.bg(active_bg).text_color(hover_fg))
+                .when(is_windows, |d| d.window_control_area(area))
+                .when(!is_windows, |d| {
+                    d.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        match area {
+                            WindowControlArea::Min => window.minimize_window(),
+                            WindowControlArea::Max => window.zoom_window(),
+                            WindowControlArea::Close => window.remove_window(),
+                            WindowControlArea::Drag => {}
+                        }
+                    })
+                })
+                .child(Icon::new(icon).size(px(13.5)))
+        };
+
+        let top_bar = h_flex()
+            .id("arc-custom-titlebar")
+            .flex_none()
+            .w_full()
+            .h(px(38.))
+            .pl_2p5()
+            .pr_2()
+            .bg(pal.shell_bg)
+            .items_center()
+            .justify_between()
+            // Left + center draggable caption bar (icon controls + session tabs, no text title, no redundant '+')
+            .child(
+                h_flex()
+                    .id("arc-titlebar-drag")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .justify_between()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div().occlude().flex_none().child(
+                                    Button::new("arc-brand-home")
+                                        .xsmall()
+                                        .ghost()
+                                        .selected(is_home_active)
+                                        .tooltip("工作台概览")
+                                        .icon(IconName::LayoutDashboard)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_home_dashboard(cx);
+                                        })),
                                 ),
-                        )
-                        .child(h_flex().items_center().gap_1().children(pill_tabs))
-                        .child(
-                            Button::new("arc-btn-new-tab")
-                                .xsmall()
-                                .ghost()
-                                .tooltip("新建 SSH 主机连接 (Ctrl+T)")
-                                .icon(IconName::Plus)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_new_host_modal(window, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .when(has_active_tab, |row| {
-                            row.child(
-                                h_flex()
-                                    .items_center()
-                                    .child(
-                                        Button::new("arc-btn-sftp-drawer")
-                                            .xsmall()
-                                            .ghost()
-                                            .selected(show_sftp)
-                                            .tooltip("SFTP 远程文件抽屉 (Ctrl+E)")
-                                            .icon(if show_sftp {
-                                                IconName::FolderOpen
-                                            } else {
-                                                IconName::Folder
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.config.layout.show_sftp_panel =
-                                                    !this.config.layout.show_sftp_panel;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .when(has_active_xfer, |this| {
-                                        this.child(
-                                            div()
-                                                .ml(px(-5.))
-                                                .mt(px(-8.))
-                                                .w(px(5.5))
-                                                .h(px(5.5))
-                                                .rounded(px(99.))
-                                                .bg(pal.accent),
-                                        )
-                                    }),
                             )
-                        })
-                        .child(
-                            Button::new("arc-btn-theme")
-                                .xsmall()
-                                .ghost()
-                                .tooltip("切换明暗外观")
-                                .icon(if is_dark {
-                                    IconName::Sun
-                                } else {
-                                    IconName::Moon
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_theme(window, cx);
-                                })),
-                        ),
-                ),
-        );
+                            .child(
+                                div().occlude().flex_none().child(
+                                    Button::new("arc-btn-sidebar")
+                                        .xsmall()
+                                        .ghost()
+                                        .tooltip("切换左侧主机栏 (Ctrl+B)")
+                                        .icon(if show_hosts {
+                                            IconName::PanelLeftClose
+                                        } else {
+                                            IconName::PanelLeftOpen
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.layout.show_host_sidebar =
+                                                !this.config.layout.show_host_sidebar;
+                                            let _ = this.config.save_default();
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                            .when(!pill_tabs.is_empty(), |row| {
+                                row.child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .pl_1()
+                                        .items_center()
+                                        .gap_1()
+                                        .children(pill_tabs),
+                                )
+                            }),
+                    )
+                    // Right-side utility icons adjacent to the 3 window control buttons
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div().occlude().child(
+                                    Button::new("arc-btn-theme")
+                                        .xsmall()
+                                        .ghost()
+                                        .tooltip("切换明暗外观")
+                                        .icon(if is_dark {
+                                            IconName::Sun
+                                        } else {
+                                            IconName::Moon
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_theme(window, cx);
+                                        })),
+                                ),
+                            )
+                            .when(has_active_tab, |row| {
+                                row.child(
+                                    h_flex()
+                                        .occlude()
+                                        .items_center()
+                                        .child(
+                                            Button::new("arc-btn-sftp-drawer")
+                                                .xsmall()
+                                                .ghost()
+                                                .selected(show_sftp)
+                                                .tooltip("SFTP 远程文件栏 (Ctrl+E)")
+                                                .icon(if show_sftp {
+                                                    IconName::PanelRightClose
+                                                } else {
+                                                    IconName::PanelRightOpen
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.config.layout.show_sftp_panel =
+                                                        !this.config.layout.show_sftp_panel;
+                                                    let _ = this.config.save_default();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .when(has_active_xfer, |this| {
+                                            this.child(
+                                                div()
+                                                    .ml(px(-5.))
+                                                    .mt(px(-8.))
+                                                    .w(px(5.5))
+                                                    .h(px(5.5))
+                                                    .rounded(px(99.))
+                                                    .bg(pal.accent),
+                                            )
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+            // Right-most 3 inset rounded window control buttons (Min / Max / Red Rounded Close)
+            .child(
+                h_flex()
+                    .id("arc-window-controls")
+                    .flex_none()
+                    .ml_2()
+                    .items_center()
+                    .gap_1()
+                    .child(win_ctrl_btn(
+                        "arc-win-min",
+                        IconName::WindowMinimize,
+                        WindowControlArea::Min,
+                        false,
+                    ))
+                    .child(win_ctrl_btn(
+                        "arc-win-max",
+                        if is_maximized {
+                            IconName::WindowRestore
+                        } else {
+                            IconName::WindowMaximize
+                        },
+                        WindowControlArea::Max,
+                        false,
+                    ))
+                    .child(win_ctrl_btn(
+                        "arc-win-close",
+                        IconName::WindowClose,
+                        WindowControlArea::Close,
+                        true,
+                    )),
+            );
 
         let main_pane = if has_active_tab {
             render_terminal_pane(self, pal, window, cx)

@@ -28,10 +28,9 @@ snshell-ui = { path = "crates/snshell-ui" }
 # Desktop GPU UI framework (GPUI + GPUI Base + GPUI Component; default icons embedded cleanly in snshell-app)
 gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "x11", "web-threads"] }
 
-# SSH / Terminal / Local PTY engines (100% pure-Rust build stack, zero external C/CMake required)
+# SSH & Remote VTE Terminal engines (100% pure-Rust build stack, zero external C/CMake required)
 russh = { package = "nordisk-russh", version = "0.65.5" }
 alacritty_terminal = "0.26.0"
-portable-pty = "0.9.0"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
 
 # Serialization, error handling, diagnostics & IDs
