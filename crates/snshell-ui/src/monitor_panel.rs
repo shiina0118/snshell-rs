@@ -6,54 +6,7 @@ use crate::{palette::ArcPalette, workbench::SnShellWorkbench};
 /// Renders the high-legibility single-line bottom micro-telemetry strip (`12px` Consolas).
 pub fn render_micro_status_bar(workbench: &SnShellWorkbench, pal: ArcPalette) -> AnyElement {
     let Some(active_tab) = workbench.active_tab() else {
-        let groups = workbench.config.inventory.groups.len();
-        let hosts = workbench.config.inventory.hosts.len();
-        let open_tabs = workbench.tabs.len();
-        return h_flex()
-            .h(px(28.))
-            .px_4()
-            .justify_between()
-            .items_center()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(6.5))
-                            .h(px(6.5))
-                            .rounded(px(99.))
-                            .bg(pal.emerald),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.ink_secondary)
-                            .child("工作台就绪"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(pal.ink_muted)
-                            .child(format!(
-                                "· {groups} 个分组 · {hosts} 台主机{}",
-                                if open_tabs > 0 {
-                                    format!(" · {open_tabs} 个活跃会话")
-                                } else {
-                                    String::new()
-                                }
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .font_family("Consolas")
-                    .text_size(px(12.))
-                    .text_color(pal.ink_muted)
-                    .child("输入 user@host:port 或选择左侧主机发起 SSHv2 会话"),
-            )
-            .into_any_element();
+        return div().into_any_element();
     };
 
     let state = active_tab.current_connection_state();

@@ -60,6 +60,8 @@ pub fn render_home_dashboard(
     let hosts = workbench.config.inventory.recent_or_suggested_hosts(6);
     let total_groups = workbench.config.inventory.groups.len();
     let total_hosts = workbench.config.inventory.hosts.len();
+    let total_quick_cmds = workbench.config.inventory.quick_commands.len();
+    let toast_msg = workbench.active_clipboard_feedback().map(str::to_string);
 
     let card_bg = if pal.is_dark {
         hsla(0.0, 0.0, 0.075, 1.0) // #131313
@@ -91,8 +93,6 @@ pub fn render_home_dashboard(
 
             let dot_color = if is_open {
                 pal.emerald
-            } else if host.is_demo {
-                pal.ink_muted.opacity(0.6)
             } else {
                 pal.ink_primary
             };
@@ -166,7 +166,7 @@ pub fn render_home_dashboard(
                                     )))
                                     .xsmall()
                                     .ghost()
-                                    .tooltip("编辑连接凭据")
+                                    .tooltip("编辑主机")
                                     .icon(IconName::Settings)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
@@ -194,8 +194,6 @@ pub fn render_home_dashboard(
                                 .text_color(if is_open { pal.emerald } else { pal.ink_muted })
                                 .child(if is_open {
                                     "已连接 · 切换"
-                                } else if host.is_demo {
-                                    "示例 · 点击打开"
                                 } else {
                                     "点击连接 →"
                                 }),
@@ -223,7 +221,7 @@ pub fn render_home_dashboard(
     let action_card = |id: &'static str,
                        icon: IconName,
                        title: &'static str,
-                       desc: &'static str| {
+                       desc: SharedString| {
         h_flex()
             .id(SharedString::from(id))
             .flex_1()
@@ -304,7 +302,6 @@ pub fn render_home_dashboard(
         .flex_1()
         .min_w_0()
         .h_full()
-        .bg(pal.canvas_bg)
         .overflow_y_scrollbar()
         .items_center()
         .px_8()
@@ -337,11 +334,32 @@ pub fn render_home_dashboard(
                                 ),
                         )
                         .child(
-                            div()
-                                .font_family("Consolas")
-                                .text_size(px(12.))
-                                .text_color(pal.ink_muted)
-                                .child(format!("{total_groups} 个分组 · {total_hosts} 台主机")),
+                            h_flex()
+                                .items_center()
+                                .gap_2p5()
+                                .when_some(toast_msg, |row, msg| {
+                                    row.child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(6.))
+                                            .bg(pal.field_bg)
+                                            .border_1()
+                                            .border_color(pal.subtle_line)
+                                            .text_size(px(11.5))
+                                            .text_color(pal.emerald)
+                                            .child(format!("✓ {msg}")),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(12.))
+                                        .text_color(pal.ink_muted)
+                                        .child(format!(
+                                            "{total_groups} 个分组 · {total_hosts} 台主机"
+                                        )),
+                                ),
                         ),
                 )
                 // Quick Connect Bar (`user@host:port`)
@@ -397,7 +415,7 @@ pub fn render_home_dashboard(
                                         "home-act-new-host",
                                         IconName::Plus,
                                         "新建 SSH 主机",
-                                        "配置 IP、端口、密码或私钥",
+                                        "配置 IP、端口、密码或私钥".into(),
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_new_host_modal(window, cx);
@@ -408,7 +426,7 @@ pub fn render_home_dashboard(
                                         "home-act-new-group",
                                         IconName::Folder,
                                         "新建主机分组",
-                                        "按环境或业务分类管理节点",
+                                        "按环境或业务分类管理节点".into(),
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_new_group_modal(window, cx);
@@ -416,21 +434,14 @@ pub fn render_home_dashboard(
                                 )
                                 .child(
                                     action_card(
-                                        "home-act-toggle-theme",
-                                        if pal.is_dark {
-                                            IconName::Sun
-                                        } else {
-                                            IconName::Moon
-                                        },
-                                        if pal.is_dark {
-                                            "切换浅色模式"
-                                        } else {
-                                            "切换纯黑模式"
-                                        },
-                                        "黑白极简高对比度外观",
+                                        "home-act-quick-cmds",
+                                        IconName::SquareTerminal,
+                                        "快捷指令管理",
+                                        format!("自定义管理 {total_quick_cmds} 条常用运维命令")
+                                            .into(),
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_theme(window, cx);
+                                        this.open_quick_commands_modal(window, cx);
                                     })),
                                 ),
                         ),

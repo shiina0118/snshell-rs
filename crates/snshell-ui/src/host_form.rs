@@ -3,11 +3,12 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputContentType, InputState},
+    scroll::ScrollableElement as _,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use snshell_core::{AuthMethod, HostProfile, UNGROUPED_GROUP_ID};
+use snshell_core::{AuthMethod, HostProfile, SessionKind, UNGROUPED_GROUP_ID};
 
 use crate::{palette::ArcPalette, workbench::SnShellWorkbench};
 
@@ -20,14 +21,18 @@ pub enum InlineGroupMode {
     ConfirmDelete,
 }
 
-/// State backing the monochrome New / Edit SSH Host modal card (with inline group CRUD,
-/// independent password / key-path / passphrase inputs, and 2-step delete confirmation).
+/// State backing the monochrome Add / Edit SSH Host modal card (with inline group CRUD,
+/// independent password / key-path / passphrase inputs, Save vs Save & Connect, and 2-step delete confirmation).
 pub struct HostEditorModal {
     pub editing_id: Option<String>,
     pub group_id: String,
+    pub group_dropdown_open: bool,
+    pub group_search_input: Entity<InputState>,
+    pub group_filter_query: String,
     pub inline_group_mode: InlineGroupMode,
     pub inline_group_input: Entity<InputState>,
     pub use_private_key: bool,
+    pub remember_password: bool,
     pub confirm_delete_host: bool,
     pub name_input: Entity<InputState>,
     pub host_input: Entity<InputState>,
@@ -43,6 +48,8 @@ pub struct HostEditorModal {
 
 impl HostEditorModal {
     pub fn new_blank(default_group_id: String, window: &mut Window, cx: &mut App) -> Self {
+        let group_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索分组名称..."));
         let inline_group_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入分组名称..."));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如: hk-prod-01"));
@@ -60,7 +67,7 @@ impl HostEditorModal {
             s
         });
         let password_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入 SSH 登录密码 (按 Enter 直接连接)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入 SSH 登录密码"));
         let key_path_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder("例如: ~/.ssh/id_ed25519 或点击右侧浏览...");
@@ -79,9 +86,13 @@ impl HostEditorModal {
         Self {
             editing_id: None,
             group_id: default_group_id,
+            group_dropdown_open: false,
+            group_search_input,
+            group_filter_query: String::new(),
             inline_group_mode: InlineGroupMode::None,
             inline_group_input,
             use_private_key: false,
+            remember_password: true,
             confirm_delete_host: false,
             name_input,
             host_input,
@@ -138,8 +149,9 @@ impl HostEditorModal {
         });
 
         match &profile.auth {
-            AuthMethod::Password { password, .. } => {
+            AuthMethod::Password { password, remember } => {
                 modal.use_private_key = false;
+                modal.remember_password = *remember;
                 modal
                     .password_input
                     .update(cx, |s, cx| s.set_value(password, window, cx));
@@ -174,8 +186,15 @@ pub fn render_host_editor_modal(
 ) -> AnyElement {
     let is_editing = modal.editing_id.is_some();
     let editing_id_for_del = modal.editing_id.clone();
+    let is_host_tab_open = modal.editing_id.as_deref().is_some_and(|hid| {
+        workbench.tabs.iter().any(|t| {
+            matches!(&t.descriptor.kind, SessionKind::SshRemote { host_id } if host_id == hid)
+        })
+    });
     let use_key = modal.use_private_key;
+    let remember_pwd = modal.remember_password;
     let confirm_delete_host = modal.confirm_delete_host;
+    let dropdown_open = modal.group_dropdown_open;
     let inline_mode = modal.inline_group_mode;
     let selected_group_id = modal.group_id.clone();
     let is_custom_group_selected = !selected_group_id.is_empty()
@@ -189,7 +208,7 @@ pub fn render_host_editor_modal(
         .inventory
         .find_group(&selected_group_id)
         .map(|g| g.name.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|| "不分组".to_string());
     let selected_group_host_count = if is_custom_group_selected {
         workbench
             .config
@@ -197,70 +216,131 @@ pub fn render_host_editor_modal(
             .hosts_in_group(&selected_group_id, "")
             .len()
     } else {
-        0
+        workbench.config.inventory.ungrouped_hosts("").len()
     };
+    let total_custom_groups = workbench.config.inventory.groups.len();
 
-    // Unmistakable high-contrast monochrome pills:
-    // 1st pill is built-in "不分组" (top-level), followed by all custom groups
-    let make_group_pill = |id: String, label: String, selected: bool, target_gid: String| {
-        div()
+    // Build filtered dropdown items (supports dozens/hundreds of groups with instant search & scrollbar)
+    let filter_raw = modal.group_filter_query.trim();
+    let filter_lower = filter_raw.to_lowercase();
+    let make_dropdown_option = |id: String,
+                                icon: IconName,
+                                label: String,
+                                count: usize,
+                                selected: bool,
+                                target_gid: String| {
+        h_flex()
             .id(SharedString::from(id))
             .cursor_pointer()
+            .h(px(30.))
             .px_2p5()
-            .py_1()
             .rounded(px(6.))
-            .border_1()
-            .text_size(px(12.))
-            .font_weight(if selected {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .bg(if selected {
-                pal.ink_primary
-            } else {
-                pal.field_bg
-            })
-            .border_color(if selected {
-                pal.ink_primary
-            } else {
-                pal.canvas_ring
-            })
-            .text_color(if selected {
-                pal.canvas_bg
-            } else {
-                pal.ink_secondary
-            })
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .when(selected, |d| d.bg(pal.pill_active))
             .when(!selected, |d| d.hover(move |s| s.bg(pal.pill_hover)))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
                 if let Some(m) = &mut this.host_modal {
                     m.group_id = target_gid.clone();
+                    m.group_dropdown_open = false;
+                    m.group_filter_query.clear();
+                    m.group_search_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
                     m.inline_group_mode = InlineGroupMode::None;
                     m.validation_error = None;
                     cx.notify();
                 }
             }))
-            .child(label)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(icon).size(px(13.5)).text_color(if selected {
+                        pal.ink_primary
+                    } else {
+                        pal.ink_muted
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(pal.ink_primary)
+                            .truncate()
+                            .child(label),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(11.))
+                            .text_color(pal.ink_muted)
+                            .child(format!("{count}")),
+                    )
+                    .child(
+                        div().w(px(13.)).flex().justify_center().when(selected, |d| {
+                            d.child(
+                                Icon::new(IconName::Check)
+                                    .size(px(12.5))
+                                    .text_color(pal.ink_primary),
+                            )
+                        }),
+                    ),
+            )
             .into_any_element()
     };
 
-    let mut group_pills: Vec<AnyElement> =
-        Vec::with_capacity(workbench.config.inventory.groups.len() + 1);
-    group_pills.push(make_group_pill(
-        "modal-grp-ungrouped".into(),
-        "不分组".into(),
-        !is_custom_group_selected,
-        UNGROUPED_GROUP_ID.to_string(),
-    ));
+    let mut dropdown_items: Vec<AnyElement> = Vec::new();
+    if filter_lower.is_empty() || "不分组".contains(&filter_lower) {
+        let ungrouped_count = workbench.config.inventory.ungrouped_hosts("").len();
+        dropdown_items.push(make_dropdown_option(
+            "modal-grp-opt-ungrouped".into(),
+            IconName::Inbox,
+            "不分组".into(),
+            ungrouped_count,
+            !is_custom_group_selected,
+            UNGROUPED_GROUP_ID.to_string(),
+        ));
+    }
     for grp in &workbench.config.inventory.groups {
+        if !filter_lower.is_empty() && !grp.name.to_lowercase().contains(&filter_lower) {
+            continue;
+        }
         let selected = grp.id == modal.group_id;
-        group_pills.push(make_group_pill(
-            format!("modal-grp-{}", grp.id),
+        let grp_count = workbench.config.inventory.hosts_in_group(&grp.id, "").len();
+        dropdown_items.push(make_dropdown_option(
+            format!("modal-grp-opt-{}", grp.id),
+            IconName::Folder,
             grp.name.clone(),
+            grp_count,
             selected,
             grp.id.clone(),
         ));
     }
+
+    let quick_create_from_filter = if !filter_raw.is_empty()
+        && !workbench
+            .config
+            .inventory
+            .groups
+            .iter()
+            .any(|g| g.name.eq_ignore_ascii_case(filter_raw))
+    {
+        Some(filter_raw.to_string())
+    } else {
+        None
+    };
 
     let field_label = |txt: &'static str| {
         div()
@@ -288,9 +368,15 @@ pub fn render_host_editor_modal(
             .flex()
             .items_center()
             .justify_center()
-            .on_any_mouse_down(|_, _, cx| {
+            .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if let Some(m) = &mut this.host_modal
+                    && m.group_dropdown_open
+                {
+                    m.group_dropdown_open = false;
+                    cx.notify();
+                }
                 cx.stop_propagation();
-            })
+            }))
             .on_mouse_up(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -300,7 +386,10 @@ pub fn render_host_editor_modal(
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     let handled_substate = if let Some(m) = &mut this.host_modal {
-                        if m.confirm_delete_host {
+                        if m.group_dropdown_open {
+                            m.group_dropdown_open = false;
+                            true
+                        } else if m.confirm_delete_host {
                             m.confirm_delete_host = false;
                             true
                         } else if m.inline_group_mode != InlineGroupMode::None {
@@ -320,7 +409,7 @@ pub fn render_host_editor_modal(
                     }
                     cx.stop_propagation();
                 } else if ev.keystroke.key == "enter" {
-                    let (in_inline_edit, can_submit_form) = this
+                    let (in_inline_edit, in_dropdown, can_submit_form) = this
                         .host_modal
                         .as_ref()
                         .map(|m| {
@@ -328,16 +417,18 @@ pub fn render_host_editor_modal(
                                 m.inline_group_mode,
                                 InlineGroupMode::Creating | InlineGroupMode::Renaming
                             );
+                            let dropdown = m.group_dropdown_open;
                             let submit = m.inline_group_mode == InlineGroupMode::None
-                                && !m.confirm_delete_host;
-                            (inline, submit)
+                                && !m.confirm_delete_host
+                                && !dropdown;
+                            (inline, dropdown, submit)
                         })
-                        .unwrap_or((false, false));
+                        .unwrap_or((false, false, false));
                     if in_inline_edit {
                         this.commit_inline_group_action(cx);
                         cx.stop_propagation();
-                    } else if can_submit_form {
-                        this.save_host_modal_and_connect(window, cx);
+                    } else if !in_dropdown && can_submit_form {
+                        this.submit_host_modal_default(window, cx);
                         cx.stop_propagation();
                     }
                 }
@@ -347,16 +438,22 @@ pub fn render_host_editor_modal(
                     .id("host-modal-card")
                     .occlude()
                     .cursor_default()
-                    .w(px(492.))
+                    .w(px(496.))
                     .p_5()
                     .gap_3p5()
                     .rounded(px(12.))
                     .border_1()
                     .border_color(pal.canvas_ring)
                     .bg(pal.drawer_bg)
-                    .on_any_mouse_down(|_, _, cx| {
+                    .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                        if let Some(m) = &mut this.host_modal
+                            && m.group_dropdown_open
+                        {
+                            m.group_dropdown_open = false;
+                            cx.notify();
+                        }
                         cx.stop_propagation();
-                    })
+                    }))
                     .on_scroll(|_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -380,9 +477,9 @@ pub fn render_host_editor_modal(
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.ink_primary)
                                             .child(if is_editing {
-                                                "编辑 SSH 主机凭据"
+                                                "编辑 SSH 主机"
                                             } else {
-                                                "新建真实 SSH 主机连接"
+                                                "添加 SSH 主机"
                                             }),
                                     ),
                             )
@@ -417,6 +514,7 @@ pub fn render_host_editor_modal(
                                                     .label("新建分组")
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         if let Some(m) = &mut this.host_modal {
+                                                            m.group_dropdown_open = false;
                                                             m.inline_group_mode =
                                                                 InlineGroupMode::Creating;
                                                             m.validation_error = None;
@@ -446,6 +544,7 @@ pub fn render_host_editor_modal(
                                                                 if let Some(m) =
                                                                     &mut this.host_modal
                                                                 {
+                                                                    m.group_dropdown_open = false;
                                                                     m.inline_group_mode =
                                                                         InlineGroupMode::Renaming;
                                                                     m.validation_error = None;
@@ -497,7 +596,208 @@ pub fn render_host_editor_modal(
                                             }),
                                     ),
                             )
-                            .child(h_flex().gap_1p5().flex_wrap().children(group_pills))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .child(
+                                        h_flex()
+                                            .id("modal-group-select-trigger")
+                                            .cursor_pointer()
+                                            .w_full()
+                                            .h(px(32.))
+                                            .px_2p5()
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(if dropdown_open {
+                                                pal.ink_primary
+                                            } else {
+                                                pal.canvas_ring
+                                            })
+                                            .bg(pal.field_bg)
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .hover(move |s| s.border_color(pal.pill_active_border))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(m) = &mut this.host_modal {
+                                                    m.group_dropdown_open = !m.group_dropdown_open;
+                                                    if m.group_dropdown_open {
+                                                        m.inline_group_mode = InlineGroupMode::None;
+                                                        m.group_filter_query.clear();
+                                                        m.group_search_input.update(
+                                                            cx,
+                                                            |s, cx| s.set_value("", window, cx),
+                                                        );
+                                                        let fh = m
+                                                            .group_search_input
+                                                            .read(cx)
+                                                            .focus_handle(cx);
+                                                        fh.focus(window, cx);
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        Icon::new(if is_custom_group_selected {
+                                                            IconName::Folder
+                                                        } else {
+                                                            IconName::Inbox
+                                                        })
+                                                        .size(px(14.))
+                                                        .text_color(pal.ink_secondary),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .text_color(pal.ink_primary)
+                                                            .truncate()
+                                                            .child(selected_group_name.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_none()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(total_custom_groups > 0, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .text_color(pal.ink_muted)
+                                                                .child(format!(
+                                                                    "共 {} 个分组",
+                                                                    total_custom_groups
+                                                                )),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Icon::new(IconName::ChevronsUpDown)
+                                                            .size(px(13.5))
+                                                            .text_color(pal.ink_muted),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(dropdown_open, |this| {
+                                        this.child(
+                                            deferred(
+                                                v_flex()
+                                                    .id("modal-group-dropdown-panel")
+                                                    .occlude()
+                                                    .absolute()
+                                                    .top(px(36.))
+                                                    .left_0()
+                                                    .right_0()
+                                                    .p_1p5()
+                                                    .gap_1p5()
+                                                    .rounded(px(8.))
+                                                    .border_1()
+                                                    .border_color(pal.canvas_ring)
+                                                    .bg(pal.drawer_bg)
+                                                    .shadow_lg()
+                                                    .on_any_mouse_down(|_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_scroll(|_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded(px(6.))
+                                                            .border_1()
+                                                            .border_color(pal.subtle_line)
+                                                            .bg(pal.field_bg)
+                                                            .child(
+                                                                Input::new(
+                                                                    &modal.group_search_input,
+                                                                )
+                                                                .xsmall()
+                                                                .appearance(false)
+                                                                .cleanable(true)
+                                                                .prefix(
+                                                                    Icon::new(IconName::Search)
+                                                                        .size(px(12.5))
+                                                                        .text_color(pal.ink_muted),
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .id("modal-group-dropdown-scroll")
+                                                            .max_h(px(196.))
+                                                            .gap_0p5()
+                                                            .overflow_y_scrollbar()
+                                                            .children(dropdown_items)
+                                                            .when_some(
+                                                                quick_create_from_filter,
+                                                                |list, new_name| {
+                                                                    let create_name =
+                                                                        new_name.clone();
+                                                                    list.child(
+                                                                        h_flex()
+                                                                            .id("modal-grp-quick-create")
+                                                                            .cursor_pointer()
+                                                                            .h(px(30.))
+                                                                            .px_2p5()
+                                                                            .rounded(px(6.))
+                                                                            .items_center()
+                                                                            .gap_2()
+                                                                            .hover(move |s| {
+                                                                                s.bg(pal.pill_hover)
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, window, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    this.quick_create_and_select_group(
+                                                                                        &create_name,
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .child(
+                                                                                Icon::new(
+                                                                                    IconName::Plus,
+                                                                                )
+                                                                                .size(px(13.))
+                                                                                .text_color(
+                                                                                    pal.emerald,
+                                                                                ),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_size(px(
+                                                                                        12.5,
+                                                                                    ))
+                                                                                    .text_color(
+                                                                                        pal.ink_primary,
+                                                                                    )
+                                                                                    .truncate()
+                                                                                    .child(format!(
+                                                                                        "新建并选中「{new_name}」"
+                                                                                    )),
+                                                                            ),
+                                                                    )
+                                                                },
+                                                            ),
+                                                    ),
+                                            )
+                                            .with_priority(120),
+                                        )
+                                    }),
+                            )
                             // Inline Create / Rename Bar
                             .when(
                                 matches!(
@@ -676,11 +976,69 @@ pub fn render_host_editor_modal(
                                 h_flex()
                                     .justify_between()
                                     .items_center()
-                                    .child(field_label(if use_key {
-                                        "私钥文件路径 *"
-                                    } else {
-                                        "SSH 登录密码 *"
-                                    }))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(field_label(if use_key {
+                                                "私钥文件路径 *"
+                                            } else {
+                                                "SSH 登录密码"
+                                            }))
+                                            .when(!use_key, |row| {
+                                                row.child(
+                                                    h_flex()
+                                                        .id("auth-remember-pwd-toggle")
+                                                        .cursor_pointer()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(px(5.))
+                                                        .border_1()
+                                                        .border_color(if remember_pwd {
+                                                            pal.pill_active_border
+                                                        } else {
+                                                            pal.subtle_line
+                                                        })
+                                                        .bg(if remember_pwd {
+                                                            pal.pill_active
+                                                        } else {
+                                                            pal.field_bg
+                                                        })
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(m) = &mut this.host_modal {
+                                                                m.remember_password =
+                                                                    !m.remember_password;
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                        .child(
+                                                            Icon::new(if remember_pwd {
+                                                                IconName::Check
+                                                            } else {
+                                                                IconName::Minus
+                                                            })
+                                                            .size(px(11.))
+                                                            .text_color(if remember_pwd {
+                                                                pal.emerald
+                                                            } else {
+                                                                pal.ink_muted
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .text_color(if remember_pwd {
+                                                                    pal.ink_primary
+                                                                } else {
+                                                                    pal.ink_muted
+                                                                })
+                                                                .child("记住密码"),
+                                                        ),
+                                                )
+                                            }),
+                                    )
                                     .child(
                                         h_flex()
                                             .gap_1()
@@ -828,7 +1186,7 @@ pub fn render_host_editor_modal(
                     .when_some(modal.validation_error.clone(), |this, err| {
                         this.child(div().text_size(px(12.5)).text_color(pal.danger).child(err))
                     })
-                    // Footer Actions (with 2-step delete confirmation)
+                    // Footer Actions: 2-step Delete on left; Cancel + Save Only + Save & Connect on right
                     .child(
                         h_flex()
                             .pt_1()
@@ -893,13 +1251,31 @@ pub fn render_host_editor_modal(
                                             })),
                                     )
                                     .child(
+                                        Button::new("modal-save-only")
+                                            .small()
+                                            .outline()
+                                            .tooltip(if is_editing {
+                                                "保存主机配置修改（不断开现有连接）"
+                                            } else {
+                                                "仅添加到主机列表，暂不发起连接"
+                                            })
+                                            .label(if is_editing { "保存" } else { "仅保存" })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_host_modal(false, window, cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("modal-save-connect")
                                             .small()
                                             .primary()
-                                            .tooltip("保存配置并发起 SSH 连接 (Enter)")
-                                            .label("保存并真实连接")
+                                            .tooltip("保存主机配置并立即发起 SSHv2 连接")
+                                            .label(if is_editing && is_host_tab_open {
+                                                "保存并重连"
+                                            } else {
+                                                "保存并连接"
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_host_modal_and_connect(window, cx);
+                                                this.save_host_modal(true, window, cx);
                                             })),
                                     ),
                             ),

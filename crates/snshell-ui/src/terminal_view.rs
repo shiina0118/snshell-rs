@@ -7,10 +7,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::{
-    palette::ArcPalette,
-    workbench::{SessionBackend, SnShellWorkbench},
-};
+use crate::{palette::ArcPalette, workbench::SnShellWorkbench};
 
 /// Live pixel & cell geometry measured on the inner terminal grid canvas.
 #[derive(Debug, Clone, Copy)]
@@ -170,13 +167,7 @@ pub fn render_terminal_pane(
     let is_focused = workbench.terminal_focus.is_focused(window);
     let show_quick = workbench.config.layout.show_quick_commands;
     let show_sftp = workbench.config.layout.show_sftp_panel;
-    let is_demo = matches!(active_tab.backend, SessionBackend::DemoSandbox { .. });
-    let demo_host_id = match &active_tab.backend {
-        SessionBackend::DemoSandbox { host_id, .. } | SessionBackend::LiveSsh { host_id, .. } => {
-            Some(host_id.clone())
-        }
-    };
-    let is_ssh = demo_host_id.is_some();
+    let host_id = active_tab.host_id.clone();
 
     let current_tab_dims = active_tab.dimensions();
     let snap = active_tab.render_vte_snapshot(pal.is_dark);
@@ -265,8 +256,7 @@ pub fn render_terminal_pane(
         })
         .collect();
 
-    let edit_id_for_btn = demo_host_id.clone();
-    let reconnect_id = demo_host_id;
+    let reconnect_id = host_id;
 
     // Zero-cost layout measurement probe driving dynamic cols × rows resize & mouse cell hit-testing
     let metrics_slot = workbench.viewport_metrics.clone();
@@ -310,7 +300,6 @@ pub fn render_terminal_pane(
         .flex_1()
         .min_w_0()
         .h_full()
-        .bg(pal.canvas_bg)
         // Top header bar inside floating canvas
         .child(
             h_flex()
@@ -397,34 +386,16 @@ pub fn render_terminal_pane(
                                     ),
                             )
                         })
-                        .when_some(edit_id_for_btn, |this, hid| {
-                            this.child(
-                                Button::new("btn-term-edit-creds")
-                                    .xsmall()
-                                    .outline()
-                                    .selected(is_demo)
-                                    .label(if is_demo {
-                                        "填写凭据并真实连接"
-                                    } else {
-                                        "编辑凭据"
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_edit_host_modal(&hid, window, cx);
-                                    })),
-                            )
-                        })
-                        .when_some(reconnect_id.filter(|_| !is_demo), |this, hid| {
-                            this.child(
-                                Button::new("btn-term-reconnect")
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip("重新发起 SSH 连接")
-                                    .icon(IconName::RefreshCw)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.reconnect_ssh_tab(&hid, window, cx);
-                                    })),
-                            )
-                        })
+                        .child(
+                            Button::new("btn-term-reconnect")
+                                .xsmall()
+                                .ghost()
+                                .tooltip("重新发起 SSH 连接")
+                                .icon(IconName::RefreshCw)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.reconnect_ssh_tab(&reconnect_id, window, cx);
+                                })),
+                        )
                         .when(has_selection, |this| {
                             this.child(
                                 Button::new("arc-copy-selection")
@@ -466,7 +437,7 @@ pub fn render_terminal_pane(
                                     cx.notify();
                                 })),
                         )
-                        .when(!show_sftp && is_ssh, |this| {
+                        .when(!show_sftp, |this| {
                             this.child(
                                 Button::new("arc-open-sftp-inline")
                                     .xsmall()
@@ -564,7 +535,10 @@ pub fn render_terminal_pane(
                     }),
                 )
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if this.host_modal.is_some() || this.group_modal.is_some() {
+                    if this.host_modal.is_some()
+                        || this.group_modal.is_some()
+                        || this.quick_cmd_modal.is_some()
+                    {
                         return;
                     }
                     let ks = &event.keystroke;
@@ -643,18 +617,45 @@ pub fn render_terminal_pane(
                         ),
                 ),
         )
-        // Optional Quick Command bar
+        // Optional Quick Command bar (with inline Manage Quick Commands button)
         .when(show_quick, |this| {
             this.child(
                 h_flex()
                     .px_4()
                     .py_2()
-                    .gap_2()
+                    .justify_between()
                     .items_center()
-                    .flex_wrap()
+                    .gap_2()
                     .border_t_1()
                     .border_color(pal.subtle_line)
-                    .children(quick_pills),
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .flex_wrap()
+                            .when(quick_pills.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(pal.ink_muted)
+                                        .child("暂无快捷指令"),
+                                )
+                            })
+                            .children(quick_pills),
+                    )
+                    .child(
+                        Button::new("arc-manage-quick-cmds")
+                            .xsmall()
+                            .ghost()
+                            .tooltip("添加 / 编辑 / 删除快捷指令")
+                            .icon(IconName::Settings2)
+                            .label("管理")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_quick_commands_modal(window, cx);
+                            })),
+                    ),
             )
         })
         .into_any_element()

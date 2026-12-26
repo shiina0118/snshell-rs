@@ -55,6 +55,21 @@ impl RemoteEntry {
     }
 }
 
+/// Safely quotes an arbitrary POSIX file/directory path for single-quoted `sh` arguments.
+pub fn posix_shell_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// Normalizes POSIX remote paths (`cd ..`, relative segments, trailing slashes).
 pub fn resolve_posix_path(current_dir: &str, target: &str) -> String {
     let target = target.trim();
@@ -92,92 +107,140 @@ fn normalize_segments(path: &str) -> String {
     }
 }
 
-/// Interactive SFTP directory model backing the prototype workbench before a live SFTP stream attaches.
-pub struct VirtualRemoteFs;
+/// Parses the output of `printf '__SNSHELL_PWD__:%s\n' "$(pwd -P)" && LC_ALL=C ls -la`
+/// from any Linux server (GNU coreutils, Debian/Ubuntu, RHEL/Rocky, Alpine BusyBox).
+pub fn parse_remote_ls_output(requested_dir: &str, raw: &str) -> (String, Vec<RemoteEntry>) {
+    let mut resolved_dir = resolve_posix_path(requested_dir, ".");
+    let mut dirs: Vec<RemoteEntry> = Vec::new();
+    let mut files: Vec<RemoteEntry> = Vec::new();
 
-impl VirtualRemoteFs {
-    pub fn list_dir(dir: &str) -> Vec<RemoteEntry> {
-        let normalized = resolve_posix_path(dir, ".");
-        let mut entries = Vec::new();
-
-        if normalized != "/" {
-            let parent = resolve_posix_path(&normalized, "..");
-            entries.push(RemoteEntry {
-                name: "..".into(),
-                full_path: parent,
-                kind: RemoteFileKind::ParentDir,
-                size_bytes: 0,
-                permissions: "drwxr-xr-x".into(),
-                owner: "root:root".into(),
-                modified_at: "--".into(),
-            });
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(pwd) = line.strip_prefix("__SNSHELL_PWD__:") {
+            let trimmed_pwd = pwd.trim();
+            if trimmed_pwd.starts_with('/') {
+                resolved_dir = normalize_segments(trimmed_pwd);
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with("total ") {
+            continue;
         }
 
-        let children: Vec<(&str, RemoteFileKind, u64, &str, &str, &str)> = match normalized.as_str()
-        {
-            "/" => vec![
-                ("etc", RemoteFileKind::Directory, 0, "drwxr-xr-x", "root:root", "2026-12-20 09:15"),
-                ("var", RemoteFileKind::Directory, 0, "drwxr-xr-x", "root:root", "2026-12-26 18:40"),
-                ("opt", RemoteFileKind::Directory, 0, "drwxr-xr-x", "root:root", "2026-12-18 14:22"),
-                ("data", RemoteFileKind::Directory, 0, "drwxr-x---", "postgres:postgres", "2026-12-26 04:00"),
-                ("root", RemoteFileKind::Directory, 0, "drwx------", "root:root", "2026-12-26 17:10"),
-            ],
-            "/etc" => vec![
-                ("nginx", RemoteFileKind::Directory, 0, "drwxr-xr-x", "root:root", "2026-12-25 11:30"),
-                ("hosts", RemoteFileKind::RegularFile, 642, "-rw-r--r--", "root:root", "2026-10-02 08:00"),
-                ("os-release", RemoteFileKind::Symlink, 48, "lrwxrwxrwx", "root:root", "2026-09-12 12:00"),
-                ("sysctl.conf", RemoteFileKind::RegularFile, 3_480, "-rw-r--r--", "root:root", "2026-11-19 16:04"),
-            ],
-            "/etc/nginx" => vec![
-                ("conf.d", RemoteFileKind::Directory, 0, "drwxr-xr-x", "root:root", "2026-12-25 11:30"),
-                ("ssl", RemoteFileKind::Directory, 0, "drwx------", "root:root", "2026-12-01 03:00"),
-                ("nginx.conf", RemoteFileKind::RegularFile, 4_892, "-rw-r--r--", "root:root", "2026-12-25 11:28"),
-                ("mime.types", RemoteFileKind::RegularFile, 5_349, "-rw-r--r--", "root:root", "2026-08-14 10:00"),
-                ("proxy_params", RemoteFileKind::RegularFile, 1_120, "-rw-r--r--", "root:root", "2026-11-05 19:45"),
-            ],
-            "/var" => vec![
-                ("log", RemoteFileKind::Directory, 0, "drwxr-xr-x", "root:syslog", "2026-12-26 19:05"),
-                ("lib", RemoteFileKind::Directory, 0, "drwxr-xr-x", "root:root", "2026-12-10 10:12"),
-            ],
-            "/var/log" => vec![
-                ("nginx", RemoteFileKind::Directory, 0, "drwxr-x---", "www-data:adm", "2026-12-26 19:00"),
-                ("syslog", RemoteFileKind::RegularFile, 18_452_910, "-rw-r-----", "syslog:adm", "2026-12-26 19:06"),
-                ("auth.log", RemoteFileKind::RegularFile, 2_341_120, "-rw-r-----", "syslog:adm", "2026-12-26 19:04"),
-                ("kern.log", RemoteFileKind::RegularFile, 912_480, "-rw-r-----", "syslog:adm", "2026-12-26 15:30"),
-                ("dpkg.log", RemoteFileKind::RegularFile, 158_200, "-rw-r--r--", "root:root", "2026-12-21 09:10"),
-            ],
-            "/opt/app" | "/opt" => vec![
-                ("releases", RemoteFileKind::Directory, 0, "drwxr-xr-x", "ops:ops", "2026-12-26 12:00"),
-                ("snshell-agentless.env", RemoteFileKind::RegularFile, 1_240, "-rw-------", "ops:ops", "2026-12-24 20:15"),
-                ("gateway-service", RemoteFileKind::RegularFile, 42_680_320, "-rwxr-xr-x", "ops:ops", "2026-12-26 11:58"),
-                ("docker-compose.yml", RemoteFileKind::RegularFile, 3_910, "-rw-r--r--", "ops:ops", "2026-12-22 14:32"),
-            ],
-            "/data/backups" | "/data" => vec![
-                ("wal_archive", RemoteFileKind::Directory, 0, "drwxr-x---", "postgres:postgres", "2026-12-26 18:00"),
-                ("pg17_full_20261226.dump.zst", RemoteFileKind::RegularFile, 1_642_850_304, "-rw-r-----", "postgres:postgres", "2026-12-26 04:00"),
-                ("pg17_full_20261225.dump.zst", RemoteFileKind::RegularFile, 1_598_120_960, "-rw-r-----", "postgres:postgres", "2026-12-25 04:00"),
-                ("verify_checksum.sha256", RemoteFileKind::RegularFile, 256, "-rw-r--r--", "postgres:postgres", "2026-12-26 04:02"),
-            ],
-            _ => vec![
-                (".bashrc", RemoteFileKind::RegularFile, 3_771, "-rw-r--r--", "root:root", "2026-09-01 12:00"),
-                (".ssh", RemoteFileKind::Directory, 0, "drwx------", "root:root", "2026-12-15 10:20"),
-                ("deploy.sh", RemoteFileKind::RegularFile, 2_480, "-rwxr-xr-x", "root:root", "2026-12-24 18:30"),
-            ],
+        let Some((perms, owner, size_bytes, modified_at, raw_name)) = split_ls_la_columns(line)
+        else {
+            continue;
         };
 
-        for (name, kind, size_bytes, permissions, owner, modified_at) in children {
-            let full_path = resolve_posix_path(&normalized, name);
-            entries.push(RemoteEntry {
-                name: name.into(),
-                full_path,
-                kind,
-                size_bytes,
-                permissions: permissions.into(),
-                owner: owner.into(),
-                modified_at: modified_at.into(),
-            });
+        let first_char = perms.chars().next().unwrap_or('-');
+        let (kind, clean_name) = match first_char {
+            'd' => (RemoteFileKind::Directory, raw_name),
+            'l' => {
+                let link_name = raw_name
+                    .split_once(" -> ")
+                    .map(|(lhs, _)| lhs)
+                    .unwrap_or(raw_name);
+                (RemoteFileKind::Symlink, link_name)
+            }
+            _ => (RemoteFileKind::RegularFile, raw_name),
+        };
+
+        if clean_name.is_empty() || clean_name == "." || clean_name == ".." {
+            continue;
         }
 
-        entries
+        let full_path = resolve_posix_path(&resolved_dir, clean_name);
+        let entry = RemoteEntry {
+            name: clean_name.to_string(),
+            full_path,
+            kind,
+            size_bytes,
+            permissions: perms.to_string(),
+            owner,
+            modified_at,
+        };
+
+        if kind == RemoteFileKind::Directory {
+            dirs.push(entry);
+        } else {
+            files.push(entry);
+        }
     }
+
+    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    let mut entries = Vec::with_capacity(dirs.len() + files.len() + 1);
+    if resolved_dir != "/" {
+        let parent = resolve_posix_path(&resolved_dir, "..");
+        entries.push(RemoteEntry {
+            name: "..".into(),
+            full_path: parent,
+            kind: RemoteFileKind::ParentDir,
+            size_bytes: 0,
+            permissions: "drwxr-xr-x".into(),
+            owner: String::new(),
+            modified_at: String::new(),
+        });
+    }
+    entries.extend(dirs);
+    entries.extend(files);
+
+    (resolved_dir, entries)
+}
+
+/// Splits a standard `LC_ALL=C ls -la` row into `(permissions, owner:group, size_bytes, modified_at, exact_filename)`
+/// preserving all spaces inside `exact_filename`.
+fn split_ls_la_columns(line: &str) -> Option<(&str, String, u64, String, &str)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0;
+    let mut tokens: [(usize, usize); 8] = [(0, 0); 8];
+
+    for slot in &mut tokens {
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len {
+            return None;
+        }
+        let start = pos;
+        while pos < len && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        *slot = (start, pos);
+    }
+
+    // Skip the single space delimiter before the filename (preserving leading/inner spaces if any remain)
+    if pos >= len {
+        return None;
+    }
+    while pos < len && bytes[pos] == b' ' {
+        pos += 1;
+        break;
+    }
+    if pos >= len {
+        return None;
+    }
+
+    let perms = &line[tokens[0].0..tokens[0].1];
+    if perms.len() < 4 {
+        return None;
+    }
+    let user = &line[tokens[2].0..tokens[2].1];
+    let group = &line[tokens[3].0..tokens[3].1];
+    let size_str = &line[tokens[4].0..tokens[4].1];
+    let size_bytes = size_str.parse::<u64>().unwrap_or(0);
+    let m1 = &line[tokens[5].0..tokens[5].1];
+    let m2 = &line[tokens[6].0..tokens[6].1];
+    let m3 = &line[tokens[7].0..tokens[7].1];
+    let filename = &line[pos..];
+
+    Some((
+        perms,
+        format!("{user}:{group}"),
+        size_bytes,
+        format!("{m1} {m2} {m3}"),
+        filename,
+    ))
 }

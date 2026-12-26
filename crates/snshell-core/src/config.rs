@@ -19,6 +19,12 @@ pub struct WorkbenchLayoutConfig {
     pub show_bottom_metrics: bool,
     pub monitor_interval_ms: u64,
     pub terminal_font_size: f32,
+    #[serde(default = "default_sftp_panel_width")]
+    pub sftp_panel_width: f32,
+}
+
+fn default_sftp_panel_width() -> f32 {
+    320.0
 }
 
 impl Default for WorkbenchLayoutConfig {
@@ -30,6 +36,7 @@ impl Default for WorkbenchLayoutConfig {
             show_bottom_metrics: true,
             monitor_interval_ms: 3_000,
             terminal_font_size: 14.0,
+            sftp_panel_width: default_sftp_panel_width(),
         }
     }
 }
@@ -47,7 +54,7 @@ impl Default for AppConfig {
         Self {
             theme: ThemePreference::Dark,
             layout: WorkbenchLayoutConfig::default(),
-            inventory: HostInventory::sample_workspace(),
+            inventory: HostInventory::new_clean(),
         }
     }
 }
@@ -59,7 +66,11 @@ impl AppConfig {
 
     pub fn load_or_default() -> Self {
         let path = Self::default_config_path();
-        Self::load_from_path(&path).unwrap_or_default()
+        let mut cfg = Self::load_from_path(&path).unwrap_or_default();
+        if cfg.inventory.strip_legacy_demo_entries() {
+            let _ = cfg.save_to_path(&path);
+        }
+        cfg
     }
 
     pub fn load_from_path(path: &Path) -> CoreResult<Self> {

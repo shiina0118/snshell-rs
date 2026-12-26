@@ -1,25 +1,27 @@
 use std::{
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Theme, ThemeMode,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Icon, IconName, Theme, ThemeMode,
     h_flex,
     input::{InputEvent, InputState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use snshell_core::{
-    AppConfig, AuthMethod, ConnectionState, HostProfile, SessionDescriptor, SessionId, SessionKind,
-    ThemePreference, UNGROUPED_GROUP_ID,
+    AppConfig, AuthMethod, ConnectionState, HostProfile, QuickCommand, SessionDescriptor,
+    SessionId, SessionKind, ThemePreference, UNGROUPED_GROUP_ID,
 };
 use snshell_monitor::ServerSnapshot;
-use snshell_sftp::{RemoteEntry, TransferQueue, TransferStatus, VirtualRemoteFs};
-use snshell_ssh::{LiveSshSession, TunnelRegistry};
+use snshell_sftp::{RemoteEntry, TransferDirection, TransferQueue, resolve_posix_path};
+use snshell_ssh::{LiveSshSession, SftpEvent, TunnelRegistry};
 use snshell_terminal::{SharedTerminalState, TerminalRenderSnapshot};
+use uuid::Uuid;
 
 use crate::{
     group_form::{GroupEditorModal, render_group_editor_modal},
@@ -28,6 +30,7 @@ use crate::{
     host_panel::render_host_panel,
     monitor_panel::render_micro_status_bar,
     palette::ArcPalette,
+    quick_command_form::{QuickCommandModal, render_quick_command_modal},
     sftp_panel::render_sftp_drawer,
     terminal_view::{TerminalViewportMetrics, render_terminal_pane},
 };
@@ -42,109 +45,55 @@ actions!(
     ]
 );
 
-/// Concrete session execution backend backing a workbench tab.
-pub enum SessionBackend {
-    /// Real async `russh` SSHv2 multiplexed PTY + `/proc` telemetry session.
-    LiveSsh {
-        host_id: String,
-        session: LiveSshSession,
-    },
-    /// Built-in sample showcase host (`is_demo = true`) until user saves real SSH credentials.
-    DemoSandbox {
-        host_id: String,
-        term: Arc<SharedTerminalState>,
-        line_buf: String,
-        demo_snapshot: ServerSnapshot,
-    },
-}
-
-/// Per-tab runtime state combining live VTE terminal, SFTP, SSH Tunnels, and telemetry.
+/// Per-tab runtime state backed exclusively by a real `russh` SSHv2 multiplexed session.
 pub struct SessionTabState {
     pub descriptor: SessionDescriptor,
-    pub backend: SessionBackend,
+    pub host_id: String,
+    pub session: LiveSshSession,
     pub sftp_dir: String,
     pub sftp_entries: Vec<RemoteEntry>,
+    pub sftp_loading: bool,
+    pub sftp_error: Option<String>,
     pub tunnels: TunnelRegistry,
     pub last_rendered_rev: u64,
+    pub last_sftp_rev: u64,
 }
 
 impl SessionTabState {
-    pub fn from_host(host: &HostProfile, cols: u16, rows: u16, tick: u64) -> Self {
-        let initial_dir = host.default_remote_dir.clone();
-        let sftp_entries = VirtualRemoteFs::list_dir(&initial_dir);
-
-        if !host.is_demo {
-            let live = LiveSshSession::connect(host.clone(), cols, rows);
-            return Self {
-                descriptor: SessionDescriptor {
-                    id: SessionId::new(),
-                    title: host.name.clone(),
-                    subtitle: format!("{} · 真实 SSHv2 会话", host.endpoint()),
-                    kind: SessionKind::SshRemote {
-                        host_id: host.id.clone(),
-                    },
-                    state: ConnectionState::Connecting,
-                    follow_terminal_cwd: true,
-                    current_dir: initial_dir.clone(),
-                },
-                backend: SessionBackend::LiveSsh {
-                    host_id: host.id.clone(),
-                    session: live,
-                },
-                sftp_dir: initial_dir,
-                sftp_entries,
-                tunnels: TunnelRegistry::from_rules(&host.tunnels),
-                last_rendered_rev: 0,
-            };
-        }
-
-        // Sample demo host with crisp ANSI VTE greeting + interactive sandbox echo
-        let term = SharedTerminalState::new(cols, rows);
-        let banner = format!(
-            "\x1b[1;36m● {}\x1b[0m ({}) · {}\r\n\
-             \x1b[90m当前为内置示例主机沙箱。点击右上角「填写凭据并真实连接」或左侧 `+` 号即可发起真实 russh SSH 连接。\x1b[0m\r\n\r\n\
-             \x1b[1;32m{}@{}\x1b[0m:\x1b[1;34m{}\x1b[0m# ",
-            host.name,
-            host.endpoint(),
-            host.os_hint,
-            host.username,
-            host.name,
-            initial_dir
-        );
-        let _ = term.ingest(banner.as_bytes());
-        let demo_snapshot =
-            ServerSnapshot::demo_for_host(&host.name, &host.host, &host.os_hint, tick);
+    pub fn connect_live(host: &HostProfile, cols: u16, rows: u16) -> Self {
+        let initial_dir = if host.default_remote_dir.trim().is_empty() {
+            "/root".to_string()
+        } else {
+            host.default_remote_dir.clone()
+        };
+        let session = LiveSshSession::connect(host.clone(), cols, rows);
 
         Self {
             descriptor: SessionDescriptor {
                 id: SessionId::new(),
                 title: host.name.clone(),
-                subtitle: format!("{} · {} (示例沙箱)", host.endpoint(), host.os_hint),
+                subtitle: format!("{} · SSHv2", host.endpoint()),
                 kind: SessionKind::SshRemote {
                     host_id: host.id.clone(),
                 },
-                state: ConnectionState::Connected { latency_ms: 9 },
+                state: ConnectionState::Connecting,
                 follow_terminal_cwd: true,
                 current_dir: initial_dir.clone(),
             },
-            backend: SessionBackend::DemoSandbox {
-                host_id: host.id.clone(),
-                term,
-                line_buf: String::new(),
-                demo_snapshot,
-            },
+            host_id: host.id.clone(),
+            session,
             sftp_dir: initial_dir,
-            sftp_entries,
+            sftp_entries: Vec::new(),
+            sftp_loading: true,
+            sftp_error: None,
             tunnels: TunnelRegistry::from_rules(&host.tunnels),
             last_rendered_rev: 0,
+            last_sftp_rev: 0,
         }
     }
 
     pub fn shared_terminal(&self) -> &Arc<SharedTerminalState> {
-        match &self.backend {
-            SessionBackend::LiveSsh { session, .. } => &session.terminal,
-            SessionBackend::DemoSandbox { term, .. } => term,
-        }
+        &self.session.terminal
     }
 
     pub fn dimensions(&self) -> (u16, u16) {
@@ -156,23 +105,7 @@ impl SessionTabState {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        match &mut self.backend {
-            SessionBackend::LiveSsh { session, .. } => {
-                session.resize(cols, rows);
-            }
-            SessionBackend::DemoSandbox { term, .. } => {
-                let mut changed = false;
-                if let Ok(mut eng) = term.engine.lock()
-                    && eng.dimensions() != (cols, rows)
-                {
-                    eng.resize(cols, rows);
-                    changed = true;
-                }
-                if changed {
-                    term.bump_revision();
-                }
-            }
-        }
+        self.session.resize(cols, rows);
     }
 
     pub fn app_cursor_mode(&self) -> bool {
@@ -222,85 +155,19 @@ impl SessionTabState {
     }
 
     pub fn current_connection_state(&self) -> ConnectionState {
-        match &self.backend {
-            SessionBackend::LiveSsh { session, .. } => session.current_state(),
-            SessionBackend::DemoSandbox { .. } => self.descriptor.state.clone(),
-        }
+        self.session.current_state()
     }
 
     pub fn current_snapshot(&self) -> Option<ServerSnapshot> {
-        match &self.backend {
-            SessionBackend::LiveSsh { session, .. } => session.latest_snapshot(),
-            SessionBackend::DemoSandbox { demo_snapshot, .. } => Some(demo_snapshot.clone()),
-        }
+        self.session.latest_snapshot()
     }
 
     pub fn transport_summary(&self) -> &'static str {
-        match &self.backend {
-            SessionBackend::LiveSsh { .. } => "· SSHv2 ChaCha20-Poly1305 (nordisk-russh)",
-            SessionBackend::DemoSandbox { .. } => "· 示例沙箱 (点击右上角填写凭据可连真实服务器)",
-        }
+        "· SSHv2 ChaCha20-Poly1305 (nordisk-russh)"
     }
 
-    pub fn send_input(&mut self, bytes: &[u8]) -> Option<String> {
-        match &mut self.backend {
-            SessionBackend::LiveSsh { session, .. } => {
-                session.write_input(bytes);
-                None
-            }
-            SessionBackend::DemoSandbox { term, line_buf, .. } => {
-                let mut changed_cwd = None;
-                for &b in bytes {
-                    match b {
-                        b'\r' | b'\n' => {
-                            let cmd = line_buf.trim().to_string();
-                            line_buf.clear();
-                            let _ = term.ingest(b"\r\n");
-                            if cmd == "clear" {
-                                let _ = term.ingest(b"\x1b[2J\x1b[H");
-                            } else if let Some(rest) = cmd.strip_prefix("cd ") {
-                                let next = snshell_sftp::resolve_posix_path(&self.sftp_dir, rest);
-                                self.descriptor.current_dir = next.clone();
-                                changed_cwd = Some(next);
-                            } else if cmd == "ls" || cmd == "ls -la" || cmd == "ll" {
-                                let _ = term.ingest(
-                                    b"\x1b[1;34mconf.d\x1b[0m  \x1b[1;34mssl\x1b[0m  nginx.conf  proxy_params\r\n",
-                                );
-                            } else if !cmd.is_empty() {
-                                let msg = format!(
-                                    "\x1b[90m[沙箱回显] `{cmd}` — 填写服务器真实密码/私钥后将在远端 PTY 执行\x1b[0m\r\n"
-                                );
-                                let _ = term.ingest(msg.as_bytes());
-                            }
-                            let prompt = format!(
-                                "\x1b[1;32mroot@{}\x1b[0m:\x1b[1;34m{}\x1b[0m# ",
-                                self.descriptor.title, self.descriptor.current_dir
-                            );
-                            let _ = term.ingest(prompt.as_bytes());
-                        }
-                        0x7f | 0x08 => {
-                            if line_buf.pop().is_some() {
-                                let _ = term.ingest(b"\x08 \x08");
-                            }
-                        }
-                        0x03 => {
-                            line_buf.clear();
-                            let prompt = format!(
-                                "^C\r\n\x1b[1;32mroot@{}\x1b[0m:\x1b[1;34m{}\x1b[0m# ",
-                                self.descriptor.title, self.descriptor.current_dir
-                            );
-                            let _ = term.ingest(prompt.as_bytes());
-                        }
-                        ch if ch >= 0x20 => {
-                            line_buf.push(ch as char);
-                            let _ = term.ingest(&[ch]);
-                        }
-                        _ => {}
-                    }
-                }
-                changed_cwd
-            }
-        }
+    pub fn send_input(&mut self, bytes: &[u8]) {
+        self.session.write_input(bytes);
     }
 }
 
@@ -309,10 +176,12 @@ pub struct SnShellWorkbench {
     pub config: AppConfig,
     pub tabs: Vec<SessionTabState>,
     pub active_tab_ix: Option<usize>,
-    pub sample_tick: u64,
     pub transfer_queue: TransferQueue,
     pub host_search_input: Entity<InputState>,
     pub quick_connect_input: Entity<InputState>,
+    pub sftp_path_input: Entity<InputState>,
+    pub pending_sftp_path_sync: Option<String>,
+    pub resizing_sftp_start: Option<(f32, f32)>,
     pub host_filter_query: String,
     pub hovered_group_id: Option<String>,
     pub hovered_host_id: Option<String>,
@@ -325,6 +194,7 @@ pub struct SnShellWorkbench {
     pub terminal_focus: FocusHandle,
     pub host_modal: Option<HostEditorModal>,
     pub group_modal: Option<GroupEditorModal>,
+    pub quick_cmd_modal: Option<QuickCommandModal>,
     _subscriptions: Vec<Subscription>,
     _frame_pump_task: Task<()>,
     _telemetry_task: Task<()>,
@@ -338,6 +208,8 @@ impl SnShellWorkbench {
             InputState::new(window, cx)
                 .placeholder("快速连接：输入 user@host:port 或 IP 后回车，例如 root@192.168.1.100:22")
         });
+        let sftp_path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/root (输入远端目录后回车跳转)"));
         let terminal_focus = cx.focus_handle();
 
         let search_sub = cx.subscribe(&host_search_input, |this, input, event, cx| {
@@ -352,6 +224,16 @@ impl SnShellWorkbench {
                 this.trigger_quick_connect(window, cx);
             }
         });
+
+        let sftp_path_sub =
+            cx.subscribe_in(&sftp_path_input, window, |this, input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let target = input.read(cx).value().trim().to_string();
+                    if !target.is_empty() {
+                        this.navigate_sftp(target, Some(window), cx);
+                    }
+                }
+            });
 
         // Launch directly onto the Quick-Launch & Recent SSH Connections dashboard
         let tabs = Vec::new();
@@ -391,10 +273,12 @@ impl SnShellWorkbench {
             config,
             tabs,
             active_tab_ix: None,
-            sample_tick: 0,
-            transfer_queue: TransferQueue::sample_queue(),
+            transfer_queue: TransferQueue::new(),
             host_search_input,
             quick_connect_input,
+            sftp_path_input,
+            pending_sftp_path_sync: None,
+            resizing_sftp_start: None,
             host_filter_query: String::new(),
             hovered_group_id: None,
             hovered_host_id: None,
@@ -407,7 +291,8 @@ impl SnShellWorkbench {
             terminal_focus,
             host_modal: None,
             group_modal: None,
-            _subscriptions: vec![search_sub, quick_sub],
+            quick_cmd_modal: None,
+            _subscriptions: vec![search_sub, quick_sub, sftp_path_sub],
             _frame_pump_task: frame_pump_task,
             _telemetry_task: telemetry_task,
         }
@@ -458,13 +343,16 @@ impl SnShellWorkbench {
             return;
         }
         let mut dirty = false;
-        for tab in &mut self.tabs {
+        let mut toast_to_show: Option<String> = None;
+        let active_ix = self.active_tab_ix;
+
+        for (tab_ix, tab) in self.tabs.iter_mut().enumerate() {
             let rev = tab.shared_terminal().current_revision();
             if rev != tab.last_rendered_rev {
                 tab.last_rendered_rev = rev;
                 dirty = true;
 
-                // Sync remote shell OSC-7 / prompt title CWD changes into SFTP Path Follow (O(1), zero grid snapshot)
+                // Sync remote shell OSC-7 / prompt title CWD changes into live remote SFTP directory listing
                 if tab.descriptor.follow_terminal_cwd {
                     let detected = tab
                         .shared_terminal()
@@ -476,9 +364,74 @@ impl SnShellWorkbench {
                         && snap_cwd != tab.sftp_dir
                     {
                         tab.sftp_dir = snap_cwd.clone();
-                        tab.descriptor.current_dir = snap_cwd;
-                        tab.sftp_entries = VirtualRemoteFs::list_dir(&tab.sftp_dir);
+                        tab.descriptor.current_dir = snap_cwd.clone();
+                        tab.sftp_loading = true;
+                        tab.sftp_error = None;
+                        tab.session.request_list_dir(snap_cwd.clone());
+                        if active_ix == Some(tab_ix) {
+                            self.pending_sftp_path_sync = Some(snap_cwd);
+                        }
                     }
+                }
+            }
+
+            let sftp_rev = tab.session.sftp_revision();
+            if sftp_rev != tab.last_sftp_rev {
+                tab.last_sftp_rev = sftp_rev;
+                for ev in tab.session.drain_sftp_events() {
+                    match ev {
+                        SftpEvent::DirLoaded { dir, entries } => {
+                            tab.sftp_dir = dir.clone();
+                            tab.descriptor.current_dir = dir.clone();
+                            tab.sftp_entries = entries;
+                            tab.sftp_loading = false;
+                            tab.sftp_error = None;
+                            if active_ix == Some(tab_ix) {
+                                self.pending_sftp_path_sync = Some(dir);
+                            }
+                        }
+                        SftpEvent::DirError { error, .. } => {
+                            tab.sftp_loading = false;
+                            tab.sftp_error = Some(error);
+                        }
+                        SftpEvent::TransferProgress {
+                            id,
+                            transferred_bytes,
+                            total_bytes,
+                            speed_mbps,
+                        } => {
+                            self.transfer_queue.update_progress(
+                                id,
+                                transferred_bytes,
+                                total_bytes,
+                                speed_mbps,
+                            );
+                        }
+                        SftpEvent::TransferCompleted {
+                            id,
+                            direction,
+                            file_name,
+                            remote_dir,
+                        } => {
+                            self.transfer_queue.complete_transfer(id);
+                            match direction {
+                                TransferDirection::Upload => {
+                                    if !remote_dir.is_empty() {
+                                        tab.sftp_loading = true;
+                                        tab.session.request_list_dir(remote_dir);
+                                    }
+                                    toast_to_show = Some(format!("已上传 {file_name}"));
+                                }
+                                TransferDirection::Download => {
+                                    toast_to_show = Some(format!("已下载 {file_name}"));
+                                }
+                            }
+                        }
+                        SftpEvent::TransferFailed { id, error, .. } => {
+                            self.transfer_queue.fail_transfer(id, error);
+                        }
+                    }
+                    dirty = true;
                 }
             }
 
@@ -488,7 +441,9 @@ impl SnShellWorkbench {
                 dirty = true;
             }
         }
-        if dirty {
+        if let Some(msg) = toast_to_show {
+            self.show_clipboard_feedback(msg, cx);
+        } else if dirty {
             cx.notify();
         }
     }
@@ -664,6 +619,13 @@ impl SnShellWorkbench {
         .detach();
     }
 
+    pub fn clear_host_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.host_filter_query.clear();
+        self.host_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
     pub fn send_bytes_to_active_tab(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         if let Some(ix) = self.active_tab_ix
             && let Some(tab) = self.tabs.get_mut(ix)
@@ -673,12 +635,7 @@ impl SnShellWorkbench {
             {
                 tab.shared_terminal().bump_revision();
             }
-            if let Some(new_cwd) = tab.send_input(bytes)
-                && tab.descriptor.follow_terminal_cwd
-            {
-                tab.sftp_dir = new_cwd.clone();
-                tab.sftp_entries = VirtualRemoteFs::list_dir(&new_cwd);
-            }
+            tab.send_input(bytes);
             cx.notify();
         }
     }
@@ -729,13 +686,40 @@ impl SnShellWorkbench {
         }
     }
 
+    fn connect_host_with_profile(
+        &mut self,
+        profile: &HostProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (cols, rows) = self.current_viewport_grid_size();
+        if let Some(ix) = self.tabs.iter().position(|tab| tab.host_id == profile.id) {
+            self.tabs[ix] = SessionTabState::connect_live(profile, cols, rows);
+            self.active_tab_ix = Some(ix);
+        } else {
+            self.tabs
+                .push(SessionTabState::connect_live(profile, cols, rows));
+            self.active_tab_ix = Some(self.tabs.len() - 1);
+        }
+        self.config.inventory.record_recent_host(&profile.id);
+        let _ = self.config.save_default();
+        if let Some(tab) = self.active_tab() {
+            let dir = tab.sftp_dir.clone();
+            self.sftp_path_input
+                .update(cx, |s, cx| s.set_value(dir, window, cx));
+        }
+        self.terminal_focus.focus(window, cx);
+        cx.notify();
+    }
+
     pub fn open_or_focus_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(existing_ix) = self.tabs.iter().position(|tab| {
-            matches!(&tab.descriptor.kind, SessionKind::SshRemote { host_id: id } if id == host_id)
-        }) {
+        if let Some(existing_ix) = self.tabs.iter().position(|tab| tab.host_id == host_id) {
             self.active_tab_ix = Some(existing_ix);
             let (cols, rows) = self.current_viewport_grid_size();
             self.tabs[existing_ix].resize(cols, rows);
+            let dir = self.tabs[existing_ix].sftp_dir.clone();
+            self.sftp_path_input
+                .update(cx, |s, cx| s.set_value(dir, window, cx));
             self.config.inventory.record_recent_host(host_id);
             let _ = self.config.save_default();
             self.terminal_focus.focus(window, cx);
@@ -744,18 +728,15 @@ impl SnShellWorkbench {
         }
 
         if let Some(profile) = self.config.inventory.find_host(host_id).cloned() {
-            let (cols, rows) = self.current_viewport_grid_size();
-            self.tabs.push(SessionTabState::from_host(
-                &profile,
-                cols,
-                rows,
-                self.sample_tick,
-            ));
-            self.active_tab_ix = Some(self.tabs.len() - 1);
-            self.config.inventory.record_recent_host(host_id);
-            let _ = self.config.save_default();
-            self.terminal_focus.focus(window, cx);
-            cx.notify();
+            if !profile.has_usable_credentials() {
+                self.open_edit_host_modal(host_id, window, cx);
+                if let Some(modal) = &mut self.host_modal {
+                    modal.validation_error = Some("请输入 SSH 登录密码后按 Enter 连接".into());
+                }
+                cx.notify();
+                return;
+            }
+            self.connect_host_with_profile(&profile, window, cx);
         }
     }
 
@@ -763,21 +744,15 @@ impl SnShellWorkbench {
         let Some(profile) = self.config.inventory.find_host(host_id).cloned() else {
             return;
         };
-        let (cols, rows) = self.current_viewport_grid_size();
-        if let Some(ix) = self.tabs.iter().position(|tab| {
-            matches!(&tab.descriptor.kind, SessionKind::SshRemote { host_id: id } if id == host_id)
-        }) {
-            self.tabs[ix] = SessionTabState::from_host(&profile, cols, rows, self.sample_tick);
-            self.active_tab_ix = Some(ix);
-        } else {
-            self.tabs
-                .push(SessionTabState::from_host(&profile, cols, rows, self.sample_tick));
-            self.active_tab_ix = Some(self.tabs.len() - 1);
+        if !profile.has_usable_credentials() {
+            self.open_edit_host_modal(host_id, window, cx);
+            if let Some(modal) = &mut self.host_modal {
+                modal.validation_error = Some("请输入 SSH 登录密码后按 Enter 重新连接".into());
+            }
+            cx.notify();
+            return;
         }
-        self.config.inventory.record_recent_host(host_id);
-        let _ = self.config.save_default();
-        self.terminal_focus.focus(window, cx);
-        cx.notify();
+        self.connect_host_with_profile(&profile, window, cx);
     }
 
     pub fn copy_host_ssh_command(&mut self, host_id: &str, cx: &mut Context<Self>) {
@@ -813,7 +788,7 @@ impl SnShellWorkbench {
         for field in &submit_fields {
             subs.push(cx.subscribe_in(field, window, |this, _, ev, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.save_host_modal_and_connect(window, cx);
+                    this.submit_host_modal_default(window, cx);
                 }
             }));
         }
@@ -822,10 +797,32 @@ impl SnShellWorkbench {
                 this.commit_inline_group_action(cx);
             }
         }));
+        subs.push(cx.subscribe(
+            &modal.group_search_input,
+            |this, input, ev, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && let Some(m) = &mut this.host_modal
+                {
+                    m.group_filter_query = input.read(cx).value().trim().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &modal.group_search_input,
+            window,
+            |this, input, ev, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let q = input.read(cx).value().trim().to_string();
+                    this.confirm_group_dropdown_enter(&q, window, cx);
+                }
+            },
+        ));
         modal._subscriptions = subs;
 
         initial_focus.focus(window, cx);
         self.group_modal = None;
+        self.quick_cmd_modal = None;
         self.open_host_menu_id = None;
         self.confirming_delete_host_id = None;
         self.host_modal = Some(modal);
@@ -833,7 +830,16 @@ impl SnShellWorkbench {
     }
 
     pub fn open_new_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let modal = HostEditorModal::new_blank(UNGROUPED_GROUP_ID.to_string(), window, cx);
+        self.open_new_host_modal_in_group(UNGROUPED_GROUP_ID.to_string(), window, cx);
+    }
+
+    pub fn open_new_host_modal_in_group(
+        &mut self,
+        group_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modal = HostEditorModal::new_blank(group_id, window, cx);
         let focus = modal.host_input.read(cx).focus_handle(cx);
         self.activate_host_modal(modal, focus, window, cx);
     }
@@ -892,7 +898,28 @@ impl SnShellWorkbench {
         cx.notify();
     }
 
-    pub fn save_host_modal_and_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Default Enter-key submission for HostEditorModal:
+    /// - If editing a host that currently has an active online SSH tab, update metadata without dropping its live terminal;
+    /// - Otherwise, save and immediately initiate an SSH connection.
+    pub fn submit_host_modal_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_editing_live_online = self
+            .host_modal
+            .as_ref()
+            .and_then(|m| m.editing_id.as_deref())
+            .is_some_and(|hid| {
+                self.tabs
+                    .iter()
+                    .any(|t| t.host_id == hid && t.current_connection_state().is_online())
+            });
+        self.save_host_modal(!is_editing_live_online, window, cx);
+    }
+
+    pub fn save_host_modal(
+        &mut self,
+        connect_after_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(modal) = &mut self.host_modal else {
             return;
         };
@@ -929,7 +956,7 @@ impl SnShellWorkbench {
             if d.is_empty() { "/root".into() } else { d }
         };
 
-        let auth = if modal.use_private_key {
+        let (persisted_auth, runtime_auth) = if modal.use_private_key {
             let key_path = modal.key_path_input.read(cx).value().trim().to_string();
             if key_path.is_empty() {
                 modal.validation_error = Some("请填写或浏览选择私钥文件路径".into());
@@ -944,23 +971,34 @@ impl SnShellWorkbench {
             } else {
                 Some(raw_pass)
             };
-            AuthMethod::PrivateKey {
+            let auth = AuthMethod::PrivateKey {
                 key_path,
                 passphrase,
-            }
+            };
+            (auth.clone(), auth)
         } else {
             let password = modal.password_input.read(cx).value().to_string();
-            if password.trim().is_empty() {
-                modal.validation_error = Some("请填写 SSH 登录密码".into());
+            if connect_after_save && password.trim().is_empty() {
+                modal.validation_error = Some("请填写 SSH 登录密码（若暂不连接可点「仅保存」）".into());
                 let fh = modal.password_input.read(cx).focus_handle(cx);
                 fh.focus(window, cx);
                 cx.notify();
                 return;
             }
-            AuthMethod::Password {
+            let remember = modal.remember_password;
+            let persisted = AuthMethod::Password {
+                password: if remember {
+                    password.clone()
+                } else {
+                    String::new()
+                },
+                remember,
+            };
+            let runtime = AuthMethod::Password {
                 password,
-                remember: true,
-            }
+                remember,
+            };
+            (persisted, runtime)
         };
 
         let id = modal
@@ -976,7 +1014,7 @@ impl SnShellWorkbench {
             .map(|h| h.tunnels.clone())
             .unwrap_or_default();
 
-        let profile = HostProfile {
+        let persisted_profile = HostProfile {
             id: id.clone(),
             group_id,
             name: display_name,
@@ -985,21 +1023,44 @@ impl SnShellWorkbench {
             username,
             os_hint: "Linux SSH".into(),
             region_tag: "Live".into(),
-            auth,
+            auth: persisted_auth,
             jump_host_id: None,
             default_remote_dir: remote_dir,
             favorite: true,
-            is_demo: false,
             tunnels: existing_tunnels,
         };
 
-        self.config.inventory.upsert_host(profile);
+        let mut runtime_profile = persisted_profile.clone();
+        runtime_profile.auth = runtime_auth;
+
+        self.config.inventory.upsert_host(persisted_profile.clone());
         let _ = self.config.save_default();
         self.host_modal = None;
-        self.reconnect_ssh_tab(&id, window, cx);
+
+        if connect_after_save {
+            self.connect_host_with_profile(&runtime_profile, window, cx);
+        } else {
+            // Update tab title/subtitle live in-place if this host already has an open tab
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.host_id == id) {
+                tab.descriptor.title = persisted_profile.name.clone();
+                tab.descriptor.subtitle = format!("{} · SSHv2", persisted_profile.endpoint());
+            }
+            if self.active_tab().is_some() {
+                self.terminal_focus.focus(window, cx);
+            }
+            self.show_clipboard_feedback(
+                format!("已保存主机「{}」", persisted_profile.name),
+                cx,
+            );
+        }
     }
 
     pub fn delete_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let deleted_name = self
+            .config
+            .inventory
+            .find_host(host_id)
+            .map(|h| h.name.clone());
         self.config.inventory.remove_host(host_id);
         let _ = self.config.save_default();
         self.host_modal = None;
@@ -1012,15 +1073,17 @@ impl SnShellWorkbench {
         if self.confirming_delete_host_id.as_deref() == Some(host_id) {
             self.confirming_delete_host_id = None;
         }
-        if let Some(ix) = self.tabs.iter().position(|tab| {
-            matches!(&tab.descriptor.kind, SessionKind::SshRemote { host_id: id } if id == host_id)
-        }) {
+        if let Some(ix) = self.tabs.iter().position(|tab| tab.host_id == host_id) {
             self.close_tab_at(ix, cx);
         }
         if self.active_tab().is_some() {
             self.terminal_focus.focus(window, cx);
         }
-        cx.notify();
+        if let Some(name) = deleted_name {
+            self.show_clipboard_feedback(format!("已删除主机「{name}」"), cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn activate_group_modal(
@@ -1047,6 +1110,7 @@ impl SnShellWorkbench {
             focus.focus(window, cx);
         }
         self.host_modal = None;
+        self.quick_cmd_modal = None;
         self.open_host_menu_id = None;
         self.confirming_delete_host_id = None;
         self.group_modal = Some(modal);
@@ -1103,6 +1167,61 @@ impl SnShellWorkbench {
             self.terminal_focus.focus(window, cx);
         }
         cx.notify();
+    }
+
+    pub fn quick_create_and_select_group(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let created = self.config.inventory.create_group(trimmed, "");
+        let _ = self.config.save_default();
+        if let Some(m) = &mut self.host_modal {
+            m.group_id = created.id;
+            m.group_dropdown_open = false;
+            m.group_filter_query.clear();
+            m.group_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            m.validation_error = None;
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_group_dropdown_enter(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let q_lower = query.trim().to_lowercase();
+        let matched_gid = if q_lower.is_empty() || "不分组".contains(&q_lower) {
+            Some(UNGROUPED_GROUP_ID.to_string())
+        } else {
+            self.config
+                .inventory
+                .groups
+                .iter()
+                .find(|g| g.name.to_lowercase().contains(&q_lower))
+                .map(|g| g.id.clone())
+        };
+
+        if let Some(gid) = matched_gid {
+            if let Some(m) = &mut self.host_modal {
+                m.group_id = gid;
+                m.group_dropdown_open = false;
+                m.group_filter_query.clear();
+                m.group_search_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                cx.notify();
+            }
+        } else if !query.trim().is_empty() {
+            self.quick_create_and_select_group(query, window, cx);
+        }
     }
 
     pub fn commit_inline_group_action(&mut self, cx: &mut Context<Self>) {
@@ -1199,6 +1318,146 @@ impl SnShellWorkbench {
         cx.notify();
     }
 
+    pub fn open_quick_commands_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut modal = QuickCommandModal::new(window, cx);
+        let sub_label = cx.subscribe_in(&modal.label_input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.save_quick_command_form(window, cx);
+            }
+        });
+        let sub_cmd = cx.subscribe_in(&modal.command_input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.save_quick_command_form(window, cx);
+            }
+        });
+        modal._subscriptions = vec![sub_label, sub_cmd];
+
+        let focus = modal.label_input.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+        self.host_modal = None;
+        self.group_modal = None;
+        self.open_host_menu_id = None;
+        self.confirming_delete_host_id = None;
+        self.quick_cmd_modal = Some(modal);
+        cx.notify();
+    }
+
+    pub fn close_quick_commands_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_cmd_modal = None;
+        if self.active_tab().is_some() {
+            self.terminal_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn begin_edit_quick_command(
+        &mut self,
+        cmd_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(existing) = self
+            .config
+            .inventory
+            .quick_commands
+            .iter()
+            .find(|q| q.id == cmd_id)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(modal) = &mut self.quick_cmd_modal {
+            modal.load_for_edit(&existing, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn save_quick_command_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = &mut self.quick_cmd_modal else {
+            return;
+        };
+
+        let raw_cmd = modal
+            .command_input
+            .read(cx)
+            .value()
+            .trim_matches(['\r', '\n'])
+            .to_string();
+        if raw_cmd.trim().is_empty() {
+            modal.validation_error = Some("请填写要发送的终端命令内容".into());
+            let fh = modal.command_input.read(cx).focus_handle(cx);
+            fh.focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        let label = {
+            let l = modal.label_input.read(cx).value().trim().to_string();
+            if l.is_empty() {
+                raw_cmd.trim().to_string()
+            } else {
+                l
+            }
+        };
+
+        let final_command = if modal.auto_enter {
+            format!("{raw_cmd}\r")
+        } else {
+            raw_cmd
+        };
+
+        let id = modal
+            .editing_id
+            .clone()
+            .unwrap_or_else(|| format!("qc-{}", SessionId::new().0));
+        let was_editing = modal.editing_id.is_some();
+
+        self.config.inventory.upsert_quick_command(QuickCommand {
+            id,
+            label: label.clone(),
+            command: final_command,
+            category: "自定义".into(),
+        });
+        let _ = self.config.save_default();
+
+        if let Some(m) = &mut self.quick_cmd_modal {
+            m.reset_form(window, cx);
+        }
+        self.show_clipboard_feedback(
+            if was_editing {
+                format!("已更新指令「{label}」")
+            } else {
+                format!("已添加指令「{label}」")
+            },
+            cx,
+        );
+    }
+
+    pub fn delete_quick_command(
+        &mut self,
+        cmd_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.inventory.remove_quick_command(cmd_id) {
+            let _ = self.config.save_default();
+        }
+        if let Some(modal) = &mut self.quick_cmd_modal {
+            modal.confirming_delete_id = None;
+            if modal.editing_id.as_deref() == Some(cmd_id) {
+                modal.reset_form(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn reorder_quick_command(&mut self, cmd_id: &str, delta: i32, cx: &mut Context<Self>) {
+        if self.config.inventory.move_quick_command(cmd_id, delta) {
+            let _ = self.config.save_default();
+            cx.notify();
+        }
+    }
+
     pub fn toggle_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
         if let Some(grp) = self
             .config
@@ -1208,16 +1467,37 @@ impl SnShellWorkbench {
             .find(|g| g.id == group_id)
         {
             grp.expanded = !grp.expanded;
+            let _ = self.config.save_default();
             cx.notify();
         }
     }
 
-    pub fn navigate_sftp(&mut self, path: String, cx: &mut Context<Self>) {
+    pub fn navigate_sftp(
+        &mut self,
+        path: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = resolve_posix_path(
+            &self
+                .active_tab()
+                .map(|t| t.sftp_dir.clone())
+                .unwrap_or_else(|| "/".into()),
+            &path,
+        );
         if let Some(ix) = self.active_tab_ix
             && let Some(tab) = self.tabs.get_mut(ix)
         {
-            tab.sftp_dir = path.clone();
-            tab.sftp_entries = VirtualRemoteFs::list_dir(&path);
+            tab.sftp_dir = normalized.clone();
+            tab.sftp_loading = true;
+            tab.sftp_error = None;
+            tab.session.request_list_dir(normalized.clone());
+            if let Some(win) = window {
+                self.sftp_path_input
+                    .update(cx, |s, cx| s.set_value(&normalized, win, cx));
+            } else {
+                self.pending_sftp_path_sync = Some(normalized);
+            }
             cx.notify();
         }
     }
@@ -1231,50 +1511,126 @@ impl SnShellWorkbench {
         }
     }
 
-    pub fn download_remote_file(
+    pub fn prompt_and_upload_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择要上传到当前远端目录的文件".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && !paths.is_empty()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.upload_local_paths_to_active_sftp(paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn upload_local_paths_to_active_sftp(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.active_tab_ix else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let remote_dir = tab.sftp_dir.clone();
+        let mut started_count = 0usize;
+
+        for local_path in paths {
+            let Ok(meta) = std::fs::metadata(&local_path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(file_name) = local_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+            else {
+                continue;
+            };
+            let total_bytes = meta.len();
+            let id = Uuid::new_v4();
+            let remote_target = resolve_posix_path(&remote_dir, &file_name);
+
+            self.transfer_queue.begin_transfer(
+                id,
+                file_name.clone(),
+                remote_target,
+                local_path.to_string_lossy().to_string(),
+                TransferDirection::Upload,
+                total_bytes,
+            );
+            tab.session
+                .request_upload_file(id, local_path, remote_dir.clone(), file_name);
+            started_count += 1;
+        }
+
+        if started_count > 0 {
+            self.config.layout.show_sftp_panel = true;
+            cx.notify();
+        } else {
+            self.show_clipboard_feedback("仅支持上传文件（目录请先打包）", cx);
+        }
+    }
+
+    pub fn prompt_and_download_remote_file(
         &mut self,
         file_name: String,
         remote_path: String,
         size_bytes: u64,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.transfer_queue
-            .enqueue_download(&file_name, &remote_path, size_bytes);
-        cx.notify();
-    }
+        let default_dir = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .map(|home| {
+                let dl = home.join("Downloads");
+                if dl.is_dir() { dl } else { home }
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
 
-    pub fn refresh_telemetry_tick(&mut self, cx: &mut Context<Self>) {
-        self.sample_tick = self.sample_tick.wrapping_add(1);
-        let tick = self.sample_tick;
-        let inventory = &self.config.inventory;
-        let mut dirty = false;
-
-        for tab in &mut self.tabs {
-            if let SessionBackend::DemoSandbox {
-                host_id,
-                demo_snapshot,
-                ..
-            } = &mut tab.backend
-                && let Some(host) = inventory.find_host(host_id)
-            {
-                *demo_snapshot =
-                    ServerSnapshot::demo_for_host(&host.name, &host.host, &host.os_hint, tick);
-                dirty = true;
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&file_name));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(save_path))) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(ix) = this.active_tab_ix
+                        && let Some(tab) = this.tabs.get(ix)
+                    {
+                        let id = Uuid::new_v4();
+                        this.transfer_queue.begin_transfer(
+                            id,
+                            file_name.clone(),
+                            remote_path.clone(),
+                            save_path.to_string_lossy().to_string(),
+                            TransferDirection::Download,
+                            size_bytes,
+                        );
+                        tab.session.request_download_file(
+                            id,
+                            remote_path,
+                            save_path,
+                            file_name,
+                            size_bytes,
+                        );
+                        cx.notify();
+                    }
+                });
             }
-        }
-        let has_active_xfer = self
-            .transfer_queue
-            .items()
-            .iter()
-            .any(|i| i.status == TransferStatus::Transferring);
-        if has_active_xfer {
-            self.transfer_queue.advance_active();
-            dirty = true;
-        }
-        if dirty {
-            cx.notify();
-        }
+        })
+        .detach();
     }
+
+    pub fn refresh_telemetry_tick(&mut self, _cx: &mut Context<Self>) {}
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_mode = if cx.theme().is_dark() {
@@ -1292,19 +1648,22 @@ impl SnShellWorkbench {
 
 impl Render for SnShellWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(sync_dir) = self.pending_sftp_path_sync.take() {
+            let path_focused = self.sftp_path_input.read(cx).focus_handle(cx).is_focused(window);
+            if !path_focused {
+                self.sftp_path_input
+                    .update(cx, |s, cx| s.set_value(sync_dir, window, cx));
+            }
+        }
+
         let is_dark = cx.theme().is_dark();
         let pal = ArcPalette::for_theme(is_dark);
 
         let show_hosts = self.config.layout.show_host_sidebar;
         let has_active_tab = self.active_tab().is_some();
         let show_sftp = self.config.layout.show_sftp_panel && has_active_tab;
-        let show_metrics = self.config.layout.show_bottom_metrics;
+        let show_metrics = self.config.layout.show_bottom_metrics && has_active_tab;
         let is_home_active = !has_active_tab;
-        let has_active_xfer = self
-            .transfer_queue
-            .items()
-            .iter()
-            .any(|i| i.status == TransferStatus::Transferring);
 
         // High-contrast Fusion Pill Tabs in Top Bar (`13px`)
         let pill_tabs: Vec<AnyElement> = self
@@ -1345,6 +1704,11 @@ impl Render for SnShellWorkbench {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.active_tab_ix = Some(ix);
+                        if let Some(tab) = this.tabs.get(ix) {
+                            let dir = tab.sftp_dir.clone();
+                            this.sftp_path_input
+                                .update(cx, |s, cx| s.set_value(dir, window, cx));
+                        }
                         this.terminal_focus.focus(window, cx);
                         cx.notify();
                     }))
@@ -1361,11 +1725,7 @@ impl Render for SnShellWorkbench {
                             .max_w(px(160.))
                             .truncate()
                             .text_size(px(13.))
-                            .font_weight(if selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(if selected {
                                 pal.ink_primary
                             } else {
@@ -1401,6 +1761,40 @@ impl Render for SnShellWorkbench {
 
         let is_maximized = window.is_maximized();
         let is_windows = cfg!(target_os = "windows");
+        let tb_hover_bg = if is_dark {
+            hsla(0.0, 0.0, 0.155, 1.0)
+        } else {
+            hsla(0.0, 0.0, 0.885, 1.0)
+        };
+        let tb_active_bg = if is_dark {
+            hsla(0.0, 0.0, 0.20, 1.0)
+        } else {
+            hsla(0.0, 0.0, 0.84, 1.0)
+        };
+
+        let titlebar_icon_btn =
+            |id: &'static str, icon: IconName, selected: bool, tip: &'static str| {
+                div()
+                    .id(id)
+                    .cursor_pointer()
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(7.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(if selected {
+                        pal.ink_primary
+                    } else {
+                        pal.ink_secondary
+                    })
+                    .when(selected, |d| d.bg(pal.pill_active))
+                    .hover(move |s| s.bg(tb_hover_bg).text_color(pal.ink_primary))
+                    .active(move |s| s.bg(tb_active_bg).text_color(pal.ink_primary))
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    .child(Icon::new(icon).size(px(14.5)))
+            };
 
         let win_ctrl_btn = |id: &'static str,
                             icon: IconName,
@@ -1409,12 +1803,12 @@ impl Render for SnShellWorkbench {
             let hover_bg = if is_close {
                 hsla(0.0, 0.78, 0.52, 1.0)
             } else {
-                pal.pill_hover
+                tb_hover_bg
             };
             let active_bg = if is_close {
                 hsla(0.0, 0.78, 0.44, 1.0)
             } else {
-                pal.pill_active
+                tb_active_bg
             };
             let hover_fg = if is_close {
                 gpui_kit::white()
@@ -1424,7 +1818,6 @@ impl Render for SnShellWorkbench {
 
             div()
                 .id(id)
-                .occlude()
                 .w(px(28.))
                 .h(px(28.))
                 .rounded(px(7.))
@@ -1463,129 +1856,80 @@ impl Render for SnShellWorkbench {
             .pr_2()
             .bg(pal.shell_bg)
             .items_center()
-            .justify_between()
-            // Left + center draggable caption bar (icon controls + session tabs, no text title, no redundant '+')
+            // 1. Left interactive controls & session tabs (pure client area: crisp hover + pointer + tooltip)
             .child(
                 h_flex()
+                    .flex_none()
+                    .max_w(px(960.))
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        titlebar_icon_btn(
+                            "arc-brand-home",
+                            IconName::LayoutDashboard,
+                            is_home_active,
+                            "工作台概览",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_home_dashboard(cx);
+                        })),
+                    )
+                    .child(
+                        titlebar_icon_btn(
+                            "arc-btn-sidebar",
+                            if show_hosts {
+                                IconName::PanelLeftClose
+                            } else {
+                                IconName::PanelLeftOpen
+                            },
+                            false,
+                            "切换左侧主机栏 (Ctrl+B)",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.layout.show_host_sidebar =
+                                !this.config.layout.show_host_sidebar;
+                            let _ = this.config.save_default();
+                            cx.notify();
+                        })),
+                    )
+                    .when(!pill_tabs.is_empty(), |row| {
+                        row.child(
+                            h_flex()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .pl_1()
+                                .items_center()
+                                .gap_1()
+                                .children(pill_tabs),
+                        )
+                    }),
+            )
+            // 2. Center pure draggable window caption spacer
+            .child(
+                div()
                     .id("arc-titlebar-drag")
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(36.))
                     .h_full()
-                    .items_center()
-                    .justify_between()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div().occlude().flex_none().child(
-                                    Button::new("arc-brand-home")
-                                        .xsmall()
-                                        .ghost()
-                                        .selected(is_home_active)
-                                        .tooltip("工作台概览")
-                                        .icon(IconName::LayoutDashboard)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_home_dashboard(cx);
-                                        })),
-                                ),
-                            )
-                            .child(
-                                div().occlude().flex_none().child(
-                                    Button::new("arc-btn-sidebar")
-                                        .xsmall()
-                                        .ghost()
-                                        .tooltip("切换左侧主机栏 (Ctrl+B)")
-                                        .icon(if show_hosts {
-                                            IconName::PanelLeftClose
-                                        } else {
-                                            IconName::PanelLeftOpen
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.config.layout.show_host_sidebar =
-                                                !this.config.layout.show_host_sidebar;
-                                            let _ = this.config.save_default();
-                                            cx.notify();
-                                        })),
-                                ),
-                            )
-                            .when(!pill_tabs.is_empty(), |row| {
-                                row.child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .pl_1()
-                                        .items_center()
-                                        .gap_1()
-                                        .children(pill_tabs),
-                                )
-                            }),
-                    )
-                    // Right-side utility icons adjacent to the 3 window control buttons
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div().occlude().child(
-                                    Button::new("arc-btn-theme")
-                                        .xsmall()
-                                        .ghost()
-                                        .tooltip("切换明暗外观")
-                                        .icon(if is_dark {
-                                            IconName::Sun
-                                        } else {
-                                            IconName::Moon
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_theme(window, cx);
-                                        })),
-                                ),
-                            )
-                            .when(has_active_tab, |row| {
-                                row.child(
-                                    h_flex()
-                                        .occlude()
-                                        .items_center()
-                                        .child(
-                                            Button::new("arc-btn-sftp-drawer")
-                                                .xsmall()
-                                                .ghost()
-                                                .selected(show_sftp)
-                                                .tooltip("SFTP 远程文件栏 (Ctrl+E)")
-                                                .icon(if show_sftp {
-                                                    IconName::PanelRightClose
-                                                } else {
-                                                    IconName::PanelRightOpen
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.config.layout.show_sftp_panel =
-                                                        !this.config.layout.show_sftp_panel;
-                                                    let _ = this.config.save_default();
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .when(has_active_xfer, |this| {
-                                            this.child(
-                                                div()
-                                                    .ml(px(-5.))
-                                                    .mt(px(-8.))
-                                                    .w(px(5.5))
-                                                    .h(px(5.5))
-                                                    .rounded(px(99.))
-                                                    .bg(pal.accent),
-                                            )
-                                        }),
-                                )
-                            }),
-                    ),
+                    .window_control_area(WindowControlArea::Drag),
             )
-            // Right-most 3 inset rounded window control buttons (Min / Max / Red Rounded Close)
+            // 3. Right theme toggle button (pure client area, matching 28×28 rounded hover & tooltip)
+            .child(
+                titlebar_icon_btn(
+                    "arc-btn-theme",
+                    if is_dark {
+                        IconName::Sun
+                    } else {
+                        IconName::Moon
+                    },
+                    false,
+                    "切换明暗外观",
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_theme(window, cx);
+                })),
+            )
+            // 4. Right-most 3 inset rounded window control buttons (Min / Max / Red Rounded Close)
             .child(
                 h_flex()
                     .id("arc-window-controls")
@@ -1654,11 +1998,40 @@ impl Render for SnShellWorkbench {
             .group_modal
             .as_ref()
             .map(|modal| render_group_editor_modal(self, modal, pal, cx));
+        let quick_cmd_modal_overlay = self
+            .quick_cmd_modal
+            .as_ref()
+            .map(|modal| render_quick_command_modal(self, modal, pal, cx));
 
         v_flex()
             .id("snshell-arc-root")
             .relative()
             .key_context("SnShellWorkbench")
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some((start_x, start_w)) = this.resizing_sftp_start {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.resizing_sftp_start = None;
+                        let _ = this.config.save_default();
+                        cx.notify();
+                        return;
+                    }
+                    let dx = ev.position.x.as_f32() - start_x;
+                    let next_w = (start_w - dx).clamp(240.0, 680.0);
+                    if (this.config.layout.sftp_panel_width - next_w).abs() >= 0.5 {
+                        this.config.layout.sftp_panel_width = next_w;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.resizing_sftp_start.take().is_some() {
+                        let _ = this.config.save_default();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleHostSidebar, _, cx| {
                 this.config.layout.show_host_sidebar = !this.config.layout.show_host_sidebar;
                 cx.notify();
@@ -1686,5 +2059,6 @@ impl Render for SnShellWorkbench {
             })
             .when_some(modal_overlay, |this, overlay| this.child(overlay))
             .when_some(group_modal_overlay, |this, overlay| this.child(overlay))
+            .when_some(quick_cmd_modal_overlay, |this, overlay| this.child(overlay))
     }
 }

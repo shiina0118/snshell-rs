@@ -80,14 +80,21 @@ pub struct HostProfile {
     pub default_remote_dir: String,
     pub favorite: bool,
     #[serde(default)]
-    pub is_demo: bool,
-    #[serde(default)]
     pub tunnels: Vec<PortForwardRule>,
 }
 
 impl HostProfile {
     pub fn endpoint(&self) -> String {
         format!("{}@{}:{}", self.username, self.host, self.port)
+    }
+
+    /// Returns whether this host already has non-empty credentials ready for immediate SSH login.
+    pub fn has_usable_credentials(&self) -> bool {
+        match &self.auth {
+            AuthMethod::Password { password, .. } => !password.trim().is_empty(),
+            AuthMethod::PrivateKey { key_path, .. } => !key_path.trim().is_empty(),
+            AuthMethod::SshAgent => false,
+        }
     }
 
     /// Case-insensitive substring match against display name, host, region tag, and OS hint.
@@ -103,13 +110,25 @@ impl HostProfile {
     }
 }
 
-/// Reusable quick command snippet shown in the terminal toolbar / command drawer.
+/// Reusable quick command snippet shown in the terminal toolbar / command manager.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickCommand {
     pub id: String,
     pub label: String,
     pub command: String,
     pub category: String,
+}
+
+impl QuickCommand {
+    /// Whether clicking this quick command automatically sends trailing `\r` to execute immediately.
+    pub fn auto_enter(&self) -> bool {
+        self.command.ends_with('\r') || self.command.ends_with('\n')
+    }
+
+    /// Command text stripped of trailing `\r`/`\n` for clean display and editing.
+    pub fn display_command(&self) -> &str {
+        self.command.trim_end_matches(['\r', '\n'])
+    }
 }
 
 /// Complete host asset inventory (groups, server profiles, quick commands).
@@ -222,6 +241,44 @@ impl HostInventory {
         self.recent_host_ids.retain(|id| id != host_id);
     }
 
+    /// Inserts a new quick command or updates an existing one in-place (preserving order).
+    pub fn upsert_quick_command(&mut self, cmd: QuickCommand) {
+        if let Some(existing) = self.quick_commands.iter_mut().find(|q| q.id == cmd.id) {
+            *existing = cmd;
+        } else {
+            self.quick_commands.push(cmd);
+        }
+    }
+
+    /// Removes a quick command by ID, returning `true` if removed.
+    pub fn remove_quick_command(&mut self, cmd_id: &str) -> bool {
+        let before = self.quick_commands.len();
+        self.quick_commands.retain(|q| q.id != cmd_id);
+        self.quick_commands.len() != before
+    }
+
+    /// Moves a quick command up (`delta = -1`) or down (`delta = 1`) in display order.
+    pub fn move_quick_command(&mut self, cmd_id: &str, delta: i32) -> bool {
+        let Some(pos) = self.quick_commands.iter().position(|q| q.id == cmd_id) else {
+            return false;
+        };
+        let target = if delta < 0 {
+            if pos == 0 {
+                return false;
+            }
+            pos - 1
+        } else if delta > 0 {
+            if pos + 1 >= self.quick_commands.len() {
+                return false;
+            }
+            pos + 1
+        } else {
+            return false;
+        };
+        self.quick_commands.swap(pos, target);
+        true
+    }
+
     /// Records a host as most-recently connected (deduplicated, capped at 8 entries).
     pub fn record_recent_host(&mut self, host_id: &str) {
         self.recent_host_ids.retain(|id| id != host_id);
@@ -261,117 +318,47 @@ impl HostInventory {
             .collect()
     }
 
-    /// Built-in sample workspace; user-created or edited hosts have `is_demo = false` and use live `russh`.
-    pub fn sample_workspace() -> Self {
-        let groups = vec![
-            HostGroup {
-                id: "grp-prod".into(),
-                name: "生产核心集群".into(),
-                description: "华东主可用区高可用业务节点".into(),
-                expanded: true,
-            },
-            HostGroup {
-                id: "grp-edge".into(),
-                name: "海外与边缘网关".into(),
-                description: "BGP 接入层与跨境加速代理".into(),
-                expanded: true,
-            },
-            HostGroup {
-                id: "grp-stage".into(),
-                name: "预发与容器实验区".into(),
-                description: "K8s 测试节点与构建机".into(),
-                expanded: true,
-            },
-        ];
+    /// Clean initial workspace with zero simulated hosts or groups.
+    pub fn new_clean() -> Self {
+        Self {
+            groups: Vec::new(),
+            hosts: Vec::new(),
+            quick_commands: Self::default_quick_commands(),
+            recent_host_ids: Vec::new(),
+        }
+    }
 
-        let hosts = vec![
-            HostProfile {
-                id: "host-prod-api-01".into(),
-                group_id: "grp-prod".into(),
-                name: "prod-api-gateway-01".into(),
-                host: "10.24.1.11".into(),
-                port: 22,
-                username: "root".into(),
-                os_hint: "Ubuntu 24.04 LTS".into(),
-                region_tag: "CN-Shanghai".into(),
-                auth: AuthMethod::PrivateKey {
-                    key_path: "~/.ssh/id_ed25519".into(),
-                    passphrase: None,
-                },
-                jump_host_id: None,
-                default_remote_dir: "/etc/nginx".into(),
-                favorite: true,
-                is_demo: true,
-                tunnels: vec![PortForwardRule {
-                    name: "Prometheus Metrics".into(),
-                    kind: PortForwardKind::Local,
-                    bind_addr: "127.0.0.1".into(),
-                    bind_port: 19090,
-                    target_host: "127.0.0.1".into(),
-                    target_port: 9090,
-                    auto_start: true,
-                }],
-            },
-            HostProfile {
-                id: "host-prod-db-01".into(),
-                group_id: "grp-prod".into(),
-                name: "prod-pg17-primary".into(),
-                host: "10.24.1.20".into(),
-                port: 2222,
-                username: "postgres".into(),
-                os_hint: "Rocky Linux 9.5".into(),
-                region_tag: "CN-Shanghai".into(),
-                auth: AuthMethod::PrivateKey {
-                    key_path: "~/.ssh/id_ed25519".into(),
-                    passphrase: None,
-                },
-                jump_host_id: Some("host-prod-api-01".into()),
-                default_remote_dir: "/data/backups".into(),
-                favorite: true,
-                is_demo: true,
-                tunnels: Vec::new(),
-            },
-            HostProfile {
-                id: "host-hk-bgp".into(),
-                group_id: "grp-edge".into(),
-                name: "hk-bgp-edge-02".into(),
-                host: "47.242.88.16".into(),
-                port: 36022,
-                username: "root".into(),
-                os_hint: "Alpine 3.21".into(),
-                region_tag: "HK-ZoneB".into(),
-                auth: AuthMethod::PrivateKey {
-                    key_path: "~/.ssh/id_ed25519".into(),
-                    passphrase: None,
-                },
-                jump_host_id: None,
-                default_remote_dir: "/opt/app".into(),
-                favorite: true,
-                is_demo: true,
-                tunnels: Vec::new(),
-            },
-            HostProfile {
-                id: "host-stage-k8s".into(),
-                group_id: "grp-stage".into(),
-                name: "stage-k8s-worker-01".into(),
-                host: "192.168.50.101".into(),
-                port: 22,
-                username: "ubuntu".into(),
-                os_hint: "Ubuntu 24.04 LTS".into(),
-                region_tag: "LAN-Lab".into(),
-                auth: AuthMethod::Password {
-                    password: String::new(),
-                    remember: true,
-                },
-                jump_host_id: None,
-                default_remote_dir: "/opt/app".into(),
-                favorite: false,
-                is_demo: true,
-                tunnels: Vec::new(),
-            },
+    /// Purges legacy built-in prototype demo hosts & groups (`host-prod-api-01`, `grp-prod`, etc.)
+    /// left behind in older `.snshell/config.json` files, without touching user-created UUID entries.
+    pub fn strip_legacy_demo_entries(&mut self) -> bool {
+        const LEGACY_DEMO_HOSTS: &[&str] = &[
+            "host-prod-api-01",
+            "host-prod-db-01",
+            "host-hk-bgp",
+            "host-stage-k8s",
         ];
+        const LEGACY_DEMO_GROUPS: &[&str] = &["grp-prod", "grp-edge", "grp-stage"];
 
-        let quick_commands = vec![
+        let before_hosts = self.hosts.len();
+        let before_groups = self.groups.len();
+        let before_recent = self.recent_host_ids.len();
+
+        self.hosts
+            .retain(|h| !LEGACY_DEMO_HOSTS.contains(&h.id.as_str()));
+        self.recent_host_ids
+            .retain(|id| !LEGACY_DEMO_HOSTS.contains(&id.as_str()));
+        self.groups.retain(|g| {
+            !LEGACY_DEMO_GROUPS.contains(&g.id.as_str())
+                || self.hosts.iter().any(|h| h.group_id == g.id)
+        });
+
+        self.hosts.len() != before_hosts
+            || self.groups.len() != before_groups
+            || self.recent_host_ids.len() != before_recent
+    }
+
+    pub fn default_quick_commands() -> Vec<QuickCommand> {
+        vec![
             QuickCommand {
                 id: "qc-ls".into(),
                 label: "目录列表 (ls -la)".into(),
@@ -402,13 +389,6 @@ impl HostInventory {
                 command: "git status\r".into(),
                 category: "开发".into(),
             },
-        ];
-
-        Self {
-            groups,
-            hosts,
-            quick_commands,
-            recent_host_ids: Vec::new(),
-        }
+        ]
     }
 }

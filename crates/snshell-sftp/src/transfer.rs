@@ -40,7 +40,11 @@ pub struct TransferItem {
 impl TransferItem {
     pub fn progress_percent(&self) -> f32 {
         if self.total_bytes == 0 {
-            return 100.0;
+            return if self.status == TransferStatus::Completed {
+                100.0
+            } else {
+                0.0
+            };
         }
         ((self.transferred_bytes as f32 / self.total_bytes as f32) * 100.0).clamp(0.0, 100.0)
     }
@@ -52,67 +56,77 @@ pub struct TransferQueue {
 }
 
 impl TransferQueue {
-    pub fn sample_queue() -> Self {
-        Self {
-            items: vec![
-                TransferItem {
-                    id: Uuid::new_v4(),
-                    file_name: "gateway-service-v2.4.tar.zst".into(),
-                    remote_path: "/opt/app/releases/gateway-service-v2.4.tar.zst".into(),
-                    local_path: "D:\\Downloads\\gateway-service-v2.4.tar.zst".into(),
-                    direction: TransferDirection::Upload,
-                    transferred_bytes: 31_457_280,
-                    total_bytes: 45_088_768,
-                    speed_mbps: 18.4,
-                    status: TransferStatus::Transferring,
-                },
-                TransferItem {
-                    id: Uuid::new_v4(),
-                    file_name: "nginx.conf".into(),
-                    remote_path: "/etc/nginx/nginx.conf".into(),
-                    local_path: "D:\\Downloads\\nginx.conf".into(),
-                    direction: TransferDirection::Download,
-                    transferred_bytes: 4_892,
-                    total_bytes: 4_892,
-                    speed_mbps: 0.0,
-                    status: TransferStatus::Completed,
-                },
-            ],
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn items(&self) -> &[TransferItem] {
         &self.items
     }
 
-    pub fn enqueue_download(&mut self, file_name: &str, remote_path: &str, size_bytes: u64) {
-        let total = size_bytes.max(1024);
+    pub fn begin_transfer(
+        &mut self,
+        id: Uuid,
+        file_name: String,
+        remote_path: String,
+        local_path: String,
+        direction: TransferDirection,
+        total_bytes: u64,
+    ) {
         self.items.insert(
             0,
             TransferItem {
-                id: Uuid::new_v4(),
-                file_name: file_name.to_string(),
-                remote_path: remote_path.to_string(),
-                local_path: format!("D:\\Downloads\\{file_name}"),
-                direction: TransferDirection::Download,
-                transferred_bytes: total / 3,
-                total_bytes: total,
-                speed_mbps: 24.6,
+                id,
+                file_name,
+                remote_path,
+                local_path,
+                direction,
+                transferred_bytes: 0,
+                total_bytes,
+                speed_mbps: 0.0,
                 status: TransferStatus::Transferring,
             },
         );
+        if self.items.len() > 24 {
+            self.items.truncate(24);
+        }
     }
 
-    pub fn advance_active(&mut self) {
-        for item in &mut self.items {
-            if item.status == TransferStatus::Transferring {
-                let step = (item.total_bytes / 5).max(512);
-                item.transferred_bytes = (item.transferred_bytes + step).min(item.total_bytes);
-                if item.transferred_bytes >= item.total_bytes {
-                    item.status = TransferStatus::Completed;
-                    item.speed_mbps = 0.0;
-                }
+    pub fn update_progress(
+        &mut self,
+        id: Uuid,
+        transferred_bytes: u64,
+        total_bytes: u64,
+        speed_mbps: f32,
+    ) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.transferred_bytes = transferred_bytes;
+            if total_bytes > 0 {
+                item.total_bytes = total_bytes;
+            }
+            item.speed_mbps = speed_mbps;
+            if item.status == TransferStatus::Queued {
+                item.status = TransferStatus::Transferring;
             }
         }
+    }
+
+    pub fn complete_transfer(&mut self, id: Uuid) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.transferred_bytes = item.total_bytes;
+            item.status = TransferStatus::Completed;
+        }
+    }
+
+    pub fn fail_transfer(&mut self, id: Uuid, reason: String) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.status = TransferStatus::Failed(reason);
+            item.speed_mbps = 0.0;
+        }
+    }
+
+    pub fn clear_finished(&mut self) {
+        self.items
+            .retain(|i| matches!(i.status, TransferStatus::Queued | TransferStatus::Transferring));
     }
 }

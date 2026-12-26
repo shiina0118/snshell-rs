@@ -6775,9 +6775,11 @@ dependencies = [
  "serde",
  "snshell-core",
  "snshell-monitor",
+ "snshell-sftp",
  "snshell-terminal",
  "thiserror 2.0.24",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -6797,6 +6799,7 @@ dependencies = [
  "snshell-sftp",
  "snshell-ssh",
  "snshell-terminal",
+ "uuid",
 ]
 
 [[package]]

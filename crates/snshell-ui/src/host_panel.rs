@@ -18,7 +18,6 @@ use crate::{palette::ArcPalette, workbench::SnShellWorkbench};
 fn build_host_menu_popover(
     host_id: &str,
     is_connected: bool,
-    is_demo: bool,
     is_menu_open: bool,
     workbench_entity: &WeakEntity<SnShellWorkbench>,
     pal: ArcPalette,
@@ -55,7 +54,7 @@ fn build_host_menu_popover(
             Button::new(SharedString::from(format!("host-menu-btn-{host_id}")))
                 .xsmall()
                 .ghost()
-                .tooltip("更多操作")
+                .tooltip("主机操作")
                 .icon(IconName::EllipsisVertical),
         )
         .content(move |_state, _window, pop_cx| {
@@ -121,12 +120,12 @@ fn build_host_menu_popover(
                 .on_any_mouse_down(|_, _, cx| {
                     cx.stop_propagation();
                 })
-                // 1st menu item: 设置
+                // 1st menu item: 编辑主机
                 .child(
                     menu_item(
                         format!("hm-settings-{hid_settings}"),
                         IconName::Settings,
-                        "设置",
+                        "编辑主机",
                         pal.ink_primary,
                         pal.ink_secondary,
                     )
@@ -140,19 +139,19 @@ fn build_host_menu_popover(
                         });
                     }),
                 )
-                // 2nd menu item: 连接 / 重新连接
+                // 2nd menu item: 连接终端 / 重新连接
                 .child(
                     menu_item(
                         format!("hm-connect-{hid_connect}"),
-                        if is_connected && !is_demo {
+                        if is_connected {
                             IconName::RefreshCw
                         } else {
                             IconName::SquareTerminal
                         },
-                        if is_connected && !is_demo {
+                        if is_connected {
                             "重新连接"
                         } else {
-                            "打开终端"
+                            "连接终端"
                         },
                         pal.ink_primary,
                         pal.ink_secondary,
@@ -163,7 +162,7 @@ fn build_host_menu_popover(
                         let _ = ent_connect.update(cx, |this, cx| {
                             this.open_host_menu_id = None;
                             this.confirming_delete_host_id = None;
-                            if is_connected && !is_demo {
+                            if is_connected {
                                 this.reconnect_ssh_tab(&hid_connect, window, cx);
                             } else {
                                 this.open_or_focus_host(&hid_connect, window, cx);
@@ -290,11 +289,10 @@ fn render_host_row(
 
     let host_id = host.id.clone();
     let hover_host_id = host.id.clone();
+    let right_click_host_id = host.id.clone();
 
     let dot_color = if is_active || is_connected {
         pal.emerald
-    } else if host.is_demo {
-        pal.ink_muted.opacity(0.6)
     } else {
         pal.ink_primary
     };
@@ -329,6 +327,15 @@ fn render_host_row(
                 cx.notify();
             }
         }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_host_menu_id = Some(right_click_host_id.clone());
+                this.confirming_delete_host_id = None;
+                cx.notify();
+            }),
+        )
         // Clickable main host body (sibling of the ⋮ popover trigger)
         .child(
             h_flex()
@@ -360,11 +367,7 @@ fn render_host_row(
                         .child(
                             div()
                                 .text_size(px(13.))
-                                .font_weight(if is_active {
-                                    FontWeight::BOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
+                                .font_weight(FontWeight::NORMAL)
                                 .text_color(if is_active {
                                     pal.ink_primary
                                 } else {
@@ -388,7 +391,6 @@ fn render_host_row(
             let popover = build_host_menu_popover(
                 &host.id,
                 is_connected,
-                host.is_demo,
                 is_menu_open,
                 workbench_entity,
                 pal,
@@ -398,8 +400,8 @@ fn render_host_row(
         .into_any_element()
 }
 
-/// Renders the monochrome Arc sidebar with custom groups on top, level-1 ungrouped hosts at bottom
-/// (no folder title), hover-revealed group actions, and hover-revealed vertical-dots (`⋮`) popup menu.
+/// Renders the monochrome Arc sidebar with real custom groups on top, top-level ungrouped hosts at bottom,
+/// hover-revealed group actions (+ add host in group / edit / delete), and right-click or `⋮` host popup menu.
 pub fn render_host_panel(
     workbench: &SnShellWorkbench,
     pal: ArcPalette,
@@ -432,6 +434,7 @@ pub fn render_host_panel(
 
         let group_id = group.id.clone();
         let hover_group_id = group.id.clone();
+        let add_in_group_id = group.id.clone();
         let edit_group_id = group.id.clone();
         let delete_group_id = group.id.clone();
         let is_group_hovered = workbench.hovered_group_id.as_deref() == Some(group.id.as_str());
@@ -522,7 +525,7 @@ pub fn render_host_panel(
                                     .child(format!("{count}")),
                             ),
                     )
-                    // Hover-revealed Group Rename & Delete buttons
+                    // Hover-revealed Group Quick Add Host (+), Edit Group, & Delete Group buttons
                     .when(is_group_hovered, |this| {
                         this.child(
                             h_flex()
@@ -531,12 +534,30 @@ pub fn render_host_panel(
                                 .gap_0p5()
                                 .child(
                                     Button::new(SharedString::from(format!(
+                                        "add-host-grp-{}",
+                                        group.id
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip("在此分组添加主机")
+                                    .icon(IconName::Plus)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_new_host_modal_in_group(
+                                            add_in_group_id.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
                                         "edit-grp-{}",
                                         group.id
                                     )))
                                     .xsmall()
                                     .ghost()
-                                    .tooltip("重命名 / 管理分组")
+                                    .tooltip("编辑分组")
                                     .icon(IconName::Settings2)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
@@ -613,6 +634,19 @@ pub fn render_host_panel(
         sections.push(v_flex().gap_0p5().children(bottom_rows).into_any_element());
     }
 
+    // 3. Minimal hint only when actively filtering by search keyword with zero matches
+    if sections.is_empty() && !query.is_empty() {
+        sections.push(
+            div()
+                .pt_3()
+                .px_2()
+                .text_size(px(12.))
+                .text_color(pal.ink_muted)
+                .child("未找到匹配主机")
+                .into_any_element(),
+        );
+    }
+
     v_flex()
         .w(px(264.))
         .flex_none()
@@ -622,7 +656,7 @@ pub fn render_host_panel(
         .pt_1p5()
         .pb_1()
         .gap_2p5()
-        // Search + "新建分组" + "+ 新建主机" action row
+        // Search + "新建分组" + "+ 添加主机" action row
         .child(
             h_flex()
                 .gap_1()
@@ -663,7 +697,7 @@ pub fn render_host_panel(
                     Button::new("btn-open-new-ssh-modal")
                         .small()
                         .primary()
-                        .tooltip("新建真实 SSH 主机")
+                        .tooltip("添加 SSH 主机 (Ctrl+T)")
                         .icon(IconName::Plus)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_new_host_modal(window, cx);

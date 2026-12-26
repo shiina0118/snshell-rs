@@ -12,6 +12,7 @@ snshell-monitor.workspace = true
 snshell-sftp.workspace = true
 snshell-ssh.workspace = true
 snshell-terminal.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

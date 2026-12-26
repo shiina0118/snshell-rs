@@ -11,9 +11,11 @@ russh.workspace = true
 serde.workspace = true
 snshell-core.workspace = true
 snshell-monitor.workspace = true
+snshell-sftp.workspace = true
 snshell-terminal.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
