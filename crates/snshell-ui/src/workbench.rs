@@ -1793,7 +1793,7 @@ impl Render for SnShellWorkbench {
                     .hover(move |s| s.bg(tb_hover_bg).text_color(pal.ink_primary))
                     .active(move |s| s.bg(tb_active_bg).text_color(pal.ink_primary))
                     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .child(Icon::new(icon).size(px(14.5)))
+                    .child(Icon::new(icon).size(px(14.)))
             };
 
         let win_ctrl_btn = |id: &'static str,
@@ -1844,7 +1844,7 @@ impl Render for SnShellWorkbench {
                         }
                     })
                 })
-                .child(Icon::new(icon).size(px(13.5)))
+                .child(Icon::new(icon).size(px(14.)))
         };
 
         let top_bar = h_flex()

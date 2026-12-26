@@ -13,6 +13,7 @@ fn main() {
             if path.extension().and_then(|e| e.to_str()) == Some("svg")
                 && let Some(file_name) = path.file_name().and_then(|n| n.to_str())
             {
+                println!("cargo:rerun-if-changed={}", path.display());
                 let asset_key = format!("icons/{file_name}");
                 let abs = path.canonicalize().unwrap_or(path);
                 let abs_str = abs
