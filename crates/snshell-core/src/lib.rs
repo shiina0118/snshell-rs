@@ -1,13 +1,18 @@
 pub mod config;
 pub mod error;
 pub mod host;
+pub mod rdp;
 pub mod session;
 
 pub use config::{AppConfig, ThemePreference, WorkbenchLayoutConfig};
 pub use error::{CoreError, CoreResult};
 pub use host::{
-    AuthMethod, HostGroup, HostInventory, HostProfile, PortForwardKind, PortForwardRule,
-    QuickCommand, UNGROUPED_GROUP_ID,
+    AuthMethod, HostGroup, HostInventory, HostProfile, HostProtocol, PortForwardKind,
+    PortForwardRule, QuickCommand, RdpDisplayMode, RdpOptions, UNGROUPED_GROUP_ID,
+};
+pub use rdp::{
+    RdpProcessTracker, build_rdp_file_content, cleanup_rdp_artifacts, delete_rdp_credential,
+    launch_native_rdp, rdp_session_file_path, write_rdp_credential,
 };
 pub use session::{ConnectionState, SessionDescriptor, SessionId, SessionKind};
 
@@ -19,6 +24,7 @@ mod tests {
         HostProfile {
             id: id.into(),
             group_id: group_id.into(),
+            protocol: HostProtocol::Ssh,
             name: name.into(),
             host: host.into(),
             port: 22,
@@ -32,6 +38,7 @@ mod tests {
             jump_host_id: None,
             default_remote_dir: "/root".into(),
             favorite: false,
+            rdp: RdpOptions::default(),
             tunnels: Vec::new(),
         }
     }
@@ -140,5 +147,41 @@ mod tests {
         assert!(inv.move_quick_command("qc-custom-1", -1));
         assert!(inv.remove_quick_command("qc-custom-1"));
         assert_eq!(inv.quick_commands.len(), initial_len);
+    }
+
+    #[test]
+    fn rdp_file_generation_and_wincred_session_injection() {
+        let mut rdp_host = make_host("rdp-1", UNGROUPED_GROUP_ID, "win-server-2025", "10.20.30.40");
+        rdp_host.protocol = HostProtocol::Rdp;
+        rdp_host.port = 13389;
+        rdp_host.username = "Administrator".into();
+        rdp_host.rdp = RdpOptions {
+            domain: String::new(),
+            display_mode: RdpDisplayMode::Windowed1080p,
+            share_clipboard: true,
+            share_drives: true,
+            admin_console: false,
+        };
+
+        let payload = build_rdp_file_content(&rdp_host);
+        assert!(payload.contains("full address:s:10.20.30.40:13389"));
+        assert!(payload.contains("server port:i:13389"));
+        assert!(payload.contains("username:s:Administrator"));
+        assert!(payload.contains("desktopwidth:i:1920"));
+        assert!(payload.contains("dynamic resolution:i:1"));
+        assert!(payload.contains("prompt for credentials:i:0"));
+        assert!(payload.contains("redirectdrives:i:1"));
+
+        // Verify Win32 CredWriteW & CredDeleteW roundtrip on a synthetic loopback test target
+        write_rdp_credential(
+            "127.0.254.254",
+            13389,
+            "Administrator",
+            "",
+            "UnitT3st!P@ss\"&^",
+            false,
+        )
+        .expect("Win32 CredWriteW session injection should succeed");
+        delete_rdp_credential("127.0.254.254", 13389);
     }
 }

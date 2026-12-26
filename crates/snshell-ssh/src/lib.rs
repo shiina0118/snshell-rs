@@ -9,7 +9,8 @@ pub use tunnel::{TunnelRegistry, TunnelRuntimeStatus};
 #[cfg(test)]
 mod tests {
     use snshell_core::{
-        AuthMethod, HostProfile, PortForwardKind, PortForwardRule, UNGROUPED_GROUP_ID,
+        AuthMethod, HostProfile, HostProtocol, PortForwardKind, PortForwardRule, RdpOptions,
+        UNGROUPED_GROUP_ID,
     };
 
     use super::*;
@@ -19,6 +20,7 @@ mod tests {
         let host = HostProfile {
             id: "host-real-01".into(),
             group_id: UNGROUPED_GROUP_ID.into(),
+            protocol: HostProtocol::Ssh,
             name: "prod-gateway".into(),
             host: "10.0.0.10".into(),
             port: 22,
@@ -32,6 +34,7 @@ mod tests {
             jump_host_id: None,
             default_remote_dir: "/root".into(),
             favorite: true,
+            rdp: RdpOptions::default(),
             tunnels: vec![PortForwardRule {
                 name: "Metrics".into(),
                 kind: PortForwardKind::Local,

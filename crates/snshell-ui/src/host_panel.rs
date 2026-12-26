@@ -17,6 +17,7 @@ use crate::{palette::ArcPalette, workbench::SnShellWorkbench};
 
 fn build_host_menu_popover(
     host_id: &str,
+    is_rdp: bool,
     is_connected: bool,
     is_menu_open: bool,
     workbench_entity: &WeakEntity<SnShellWorkbench>,
@@ -139,16 +140,24 @@ fn build_host_menu_popover(
                         });
                     }),
                 )
-                // 2nd menu item: 连接终端 / 重新连接
+                // 2nd menu item: 连接终端 / 重新连接 / 启动远程桌面
                 .child(
                     menu_item(
                         format!("hm-connect-{hid_connect}"),
-                        if is_connected {
+                        if is_rdp {
+                            IconName::ExternalLink
+                        } else if is_connected {
                             IconName::RefreshCw
                         } else {
                             IconName::SquareTerminal
                         },
-                        if is_connected {
+                        if is_rdp {
+                            if is_connected {
+                                "新开远程桌面"
+                            } else {
+                                "启动远程桌面"
+                            }
+                        } else if is_connected {
                             "重新连接"
                         } else {
                             "连接终端"
@@ -162,7 +171,7 @@ fn build_host_menu_popover(
                         let _ = ent_connect.update(cx, |this, cx| {
                             this.open_host_menu_id = None;
                             this.confirming_delete_host_id = None;
-                            if is_connected {
+                            if !is_rdp && is_connected {
                                 this.reconnect_ssh_tab(&hid_connect, window, cx);
                             } else {
                                 this.open_or_focus_host(&hid_connect, window, cx);
@@ -170,12 +179,16 @@ fn build_host_menu_popover(
                         });
                     }),
                 )
-                // 3rd menu item: 复制 SSH 命令
+                // 3rd menu item: 复制 SSH / RDP 命令
                 .child(
                     menu_item(
                         format!("hm-copy-{hid_copy}"),
                         IconName::Copy,
-                        "复制 SSH 命令",
+                        if is_rdp {
+                            "复制 RDP 命令"
+                        } else {
+                            "复制 SSH 命令"
+                        },
                         pal.ink_primary,
                         pal.ink_secondary,
                     )
@@ -282,6 +295,7 @@ fn render_host_row(
     cx: &mut Context<SnShellWorkbench>,
 ) -> AnyElement {
     let is_active = active_host_id == Some(host.id.as_str());
+    let is_rdp = host.is_rdp();
     let is_connected = open_host_ids.contains(host.id.as_str());
     let is_menu_open = workbench.open_host_menu_id.as_deref() == Some(host.id.as_str());
     let is_host_hovered = workbench.hovered_host_id.as_deref() == Some(host.id.as_str());
@@ -378,18 +392,39 @@ fn render_host_row(
                         ),
                 )
                 .child(
-                    div()
+                    h_flex()
                         .flex_none()
-                        .font_family("Consolas")
-                        .text_size(px(11.5))
-                        .text_color(pal.ink_muted)
-                        .child(host.host.clone()),
+                        .items_center()
+                        .gap_1()
+                        .when(is_rdp, |row| {
+                            row.child(
+                                div()
+                                    .px_1()
+                                    .py(px(0.5))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(pal.subtle_line)
+                                    .bg(pal.field_bg)
+                                    .font_family("Consolas")
+                                    .text_size(px(10.))
+                                    .text_color(pal.ink_secondary)
+                                    .child("RDP"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(11.5))
+                                .text_color(pal.ink_muted)
+                                .child(host.host.clone()),
+                        ),
                 ),
         )
         // Lazily build the `⋮` popup menu ONLY when hovered or open (zero allocation overhead on idle rows)
         .when(show_host_menu_btn, |this| {
             let popover = build_host_menu_popover(
                 &host.id,
+                is_rdp,
                 is_connected,
                 is_menu_open,
                 workbench_entity,
@@ -414,11 +449,12 @@ pub fn render_host_panel(
         });
 
     let open_host_ids: HashSet<&str> = workbench
-        .tabs
+        .config
+        .inventory
+        .hosts
         .iter()
-        .map(|t| match &t.descriptor.kind {
-            SessionKind::SshRemote { host_id } => host_id.as_str(),
-        })
+        .filter(|h| workbench.is_host_active(&h.id))
+        .map(|h| h.id.as_str())
         .collect();
 
     let query = workbench.host_filter_query.as_str();
@@ -697,7 +733,7 @@ pub fn render_host_panel(
                     Button::new("btn-open-new-ssh-modal")
                         .small()
                         .primary()
-                        .tooltip("添加 SSH 主机 (Ctrl+T)")
+                        .tooltip("添加远程主机 (Ctrl+T)")
                         .icon(IconName::Plus)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_new_host_modal(window, cx);

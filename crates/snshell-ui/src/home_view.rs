@@ -8,45 +8,78 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use snshell_core::HostProtocol;
 
 use crate::{palette::ArcPalette, workbench::SnShellWorkbench};
 
-/// Parses a quick-connect target string like `root@192.168.1.100:2222` or `10.0.0.5`
-/// into `(username, host, port)`.
-pub fn parse_quick_connect_spec(raw: &str) -> Option<(String, String, u16)> {
+/// Parses a quick-connect target string like `root@192.168.1.100:2222`, `10.0.0.5`,
+/// `rdp://192.168.1.88`, or `192.168.1.88:3389` into `(protocol, username, host, port)`.
+pub fn parse_quick_connect_spec(raw: &str) -> Option<(HostProtocol, String, String, u16)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    let stripped = trimmed
-        .strip_prefix("ssh://")
-        .or_else(|| trimmed.strip_prefix("ssh "))
-        .unwrap_or(trimmed)
-        .trim();
-
-    let (user, host_port) = if let Some((u, rest)) = stripped.split_once('@') {
-        let u = u.trim();
-        (if u.is_empty() { "root" } else { u }, rest.trim())
+    let lower = trimmed.to_ascii_lowercase();
+    let (explicit_proto, stripped) = if lower.starts_with("rdp://") {
+        (Some(HostProtocol::Rdp), trimmed[6..].trim())
+    } else if lower.starts_with("rdp ") {
+        (Some(HostProtocol::Rdp), trimmed[4..].trim())
+    } else if lower.starts_with("mstsc.exe ") {
+        let rest = trimmed[10..].trim();
+        let rest = if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("/v:") {
+            rest[3..].trim()
+        } else {
+            rest
+        };
+        (Some(HostProtocol::Rdp), rest)
+    } else if lower.starts_with("mstsc ") {
+        let rest = trimmed[6..].trim();
+        let rest = if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("/v:") {
+            rest[3..].trim()
+        } else {
+            rest
+        };
+        (Some(HostProtocol::Rdp), rest)
+    } else if lower.starts_with("ssh://") {
+        (Some(HostProtocol::Ssh), trimmed[6..].trim())
+    } else if lower.starts_with("ssh ") {
+        (Some(HostProtocol::Ssh), trimmed[4..].trim())
     } else {
-        ("root", stripped)
+        (None, trimmed)
     };
 
-    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
-        if let Ok(parsed_port) = p.trim().parse::<u16>() {
-            (h.trim(), parsed_port)
+    let (explicit_user, host_port) = if let Some((u, rest)) = stripped.split_once('@') {
+        let u = u.trim();
+        (if u.is_empty() { None } else { Some(u) }, rest.trim())
+    } else {
+        (None, stripped)
+    };
+
+    let (host, parsed_port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+        if let Ok(port_num) = p.trim().parse::<u16>() {
+            (h.trim(), Some(port_num))
         } else {
-            (host_port, 22)
+            (host_port, None)
         }
     } else {
-        (host_port, 22)
+        (host_port, None)
     };
 
     if host.is_empty() {
         return None;
     }
 
-    Some((user.to_string(), host.to_string(), port))
+    let protocol = match explicit_proto {
+        Some(p) => p,
+        None if parsed_port == Some(3389) => HostProtocol::Rdp,
+        None => HostProtocol::Ssh,
+    };
+
+    let port = parsed_port.unwrap_or_else(|| protocol.default_port());
+    let user = explicit_user.unwrap_or_else(|| protocol.default_username());
+
+    Some((protocol, user.to_string(), host.to_string(), port))
 }
 
 /// Renders the monochrome Quick-Launch & Recent Connections dashboard inside the floating canvas
@@ -87,9 +120,8 @@ pub fn render_home_dashboard(
                 .find_group(&host.group_id)
                 .map(|g| g.name.clone())
                 .unwrap_or_default();
-            let is_open = workbench.tabs.iter().any(|t| {
-                matches!(&t.descriptor.kind, snshell_core::SessionKind::SshRemote { host_id: id } if id == &host.id)
-            });
+            let is_rdp = host.is_rdp();
+            let is_open = workbench.is_host_active(&host.id);
 
             let dot_color = if is_open {
                 pal.emerald
@@ -145,6 +177,21 @@ pub fn render_home_dashboard(
                                 .flex_none()
                                 .items_center()
                                 .gap_1()
+                                .when(is_rdp, |row| {
+                                    row.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.))
+                                            .bg(pal.field_bg)
+                                            .border_1()
+                                            .border_color(pal.subtle_line)
+                                            .font_family("Consolas")
+                                            .text_size(px(10.5))
+                                            .text_color(pal.ink_secondary)
+                                            .child("RDP"),
+                                    )
+                                })
                                 .when(!group_name.is_empty(), |row| {
                                     row.child(
                                         div()
@@ -192,7 +239,13 @@ pub fn render_home_dashboard(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(if is_open { pal.emerald } else { pal.ink_muted })
-                                .child(if is_open {
+                                .child(if is_rdp {
+                                    if is_open {
+                                        "远程桌面运行中"
+                                    } else {
+                                        "启动远程桌面 →"
+                                    }
+                                } else if is_open {
                                     "已连接 · 切换"
                                 } else {
                                     "点击连接 →"
@@ -330,7 +383,7 @@ pub fn render_home_dashboard(
                                     div()
                                         .text_size(px(13.))
                                         .text_color(pal.ink_muted)
-                                        .child("直接输入地址快速连接，或从最近记录与左侧资产树打开 SSH 会话"),
+                                        .child("直接输入地址快速连接，或从最近记录与左侧资产树打开 SSH / Windows RDP 会话"),
                                 ),
                         )
                         .child(
@@ -414,8 +467,8 @@ pub fn render_home_dashboard(
                                     action_card(
                                         "home-act-new-host",
                                         IconName::Plus,
-                                        "新建 SSH 主机",
-                                        "配置 IP、端口、密码或私钥".into(),
+                                        "新建远程主机",
+                                        "配置 Linux SSH 或 Windows RDP".into(),
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_new_host_modal(window, cx);
@@ -493,7 +546,7 @@ pub fn render_home_dashboard(
                                             .small()
                                             .primary()
                                             .icon(IconName::Plus)
-                                            .label("添加第一台 SSH 服务器")
+                                            .label("添加第一台远程主机")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_new_host_modal(window, cx);
                                             })),
@@ -513,7 +566,7 @@ pub fn render_home_dashboard(
                         .items_center()
                         .border_t_1()
                         .border_color(pal.subtle_line)
-                        .child(kbd_chip("Ctrl+T", "新建 SSH 主机"))
+                        .child(kbd_chip("Ctrl+T", "新建远程主机"))
                         .child(kbd_chip("Ctrl+B", "切换主机侧栏"))
                         .child(kbd_chip("Ctrl+E", "SFTP 文件抽屉"))
                         .child(kbd_chip("Ctrl+W", "关闭当前标签")),
@@ -524,21 +577,55 @@ pub fn render_home_dashboard(
 
 #[cfg(test)]
 mod tests {
+    use snshell_core::HostProtocol;
+
     use super::parse_quick_connect_spec;
 
     #[::core::prelude::v1::test]
     fn parses_quick_connect_variants() {
         assert_eq!(
             parse_quick_connect_spec("root@10.0.0.8:2222"),
-            Some(("root".into(), "10.0.0.8".into(), 2222))
+            Some((HostProtocol::Ssh, "root".into(), "10.0.0.8".into(), 2222))
         );
         assert_eq!(
             parse_quick_connect_spec("192.168.1.50"),
-            Some(("root".into(), "192.168.1.50".into(), 22))
+            Some((HostProtocol::Ssh, "root".into(), "192.168.1.50".into(), 22))
         );
         assert_eq!(
             parse_quick_connect_spec("ssh ubuntu@example.com"),
-            Some(("ubuntu".into(), "example.com".into(), 22))
+            Some((
+                HostProtocol::Ssh,
+                "ubuntu".into(),
+                "example.com".into(),
+                22
+            ))
+        );
+        assert_eq!(
+            parse_quick_connect_spec("rdp://192.168.1.88"),
+            Some((
+                HostProtocol::Rdp,
+                "Administrator".into(),
+                "192.168.1.88".into(),
+                3389
+            ))
+        );
+        assert_eq!(
+            parse_quick_connect_spec("192.168.1.88:3389"),
+            Some((
+                HostProtocol::Rdp,
+                "Administrator".into(),
+                "192.168.1.88".into(),
+                3389
+            ))
+        );
+        assert_eq!(
+            parse_quick_connect_spec("mstsc /v:10.0.0.12:13389"),
+            Some((
+                HostProtocol::Rdp,
+                "Administrator".into(),
+                "10.0.0.12".into(),
+                13389
+            ))
         );
         assert_eq!(parse_quick_connect_spec("   "), None);
     }

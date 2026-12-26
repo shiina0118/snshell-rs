@@ -3,7 +3,92 @@ use serde::{Deserialize, Serialize};
 /// Sentinel `group_id` for top-level (ungrouped) hosts rendered outside any group folder.
 pub const UNGROUPED_GROUP_ID: &str = "";
 
-/// Authentication strategies supported by an SSH host profile.
+/// Remote connection protocol for a managed host asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HostProtocol {
+    #[default]
+    Ssh,
+    Rdp,
+}
+
+impl HostProtocol {
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Ssh => "SSH",
+            Self::Rdp => "RDP",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Ssh => 22,
+            Self::Rdp => 3389,
+        }
+    }
+
+    pub fn default_username(self) -> &'static str {
+        match self {
+            Self::Ssh => "root",
+            Self::Rdp => "Administrator",
+        }
+    }
+}
+
+/// Display resolution / window mode when launching Windows native `mstsc.exe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RdpDisplayMode {
+    #[default]
+    Fullscreen,
+    Windowed1080p,
+    Windowed900p,
+}
+
+impl RdpDisplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fullscreen => "全屏独占",
+            Self::Windowed1080p => "1920×1080 自适应",
+            Self::Windowed900p => "1600×900 窗口",
+        }
+    }
+
+    pub fn dimensions(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Fullscreen => None,
+            Self::Windowed1080p => Some((1920, 1080)),
+            Self::Windowed900p => Some((1600, 900)),
+        }
+    }
+}
+
+/// Windows Remote Desktop (`mstsc`) session options attached to a `HostProfile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdpOptions {
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub display_mode: RdpDisplayMode,
+    #[serde(default = "default_true")]
+    pub share_clipboard: bool,
+    #[serde(default)]
+    pub share_drives: bool,
+    #[serde(default)]
+    pub admin_console: bool,
+}
+
+impl Default for RdpOptions {
+    fn default() -> Self {
+        Self {
+            domain: String::new(),
+            display_mode: RdpDisplayMode::Fullscreen,
+            share_clipboard: true,
+            share_drives: false,
+            admin_console: false,
+        }
+    }
+}
+
+/// Authentication strategies supported by an SSH or RDP host profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthMethod {
     Password {
@@ -63,12 +148,14 @@ pub struct HostGroup {
     pub expanded: bool,
 }
 
-/// Connection profile for a remote SSH host.
+/// Connection profile for a remote SSH or Windows RDP host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostProfile {
     pub id: String,
     #[serde(default)]
     pub group_id: String,
+    #[serde(default)]
+    pub protocol: HostProtocol,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -80,28 +167,51 @@ pub struct HostProfile {
     pub default_remote_dir: String,
     pub favorite: bool,
     #[serde(default)]
+    pub rdp: RdpOptions,
+    #[serde(default)]
     pub tunnels: Vec<PortForwardRule>,
 }
 
 impl HostProfile {
-    pub fn endpoint(&self) -> String {
-        format!("{}@{}:{}", self.username, self.host, self.port)
+    pub fn is_rdp(&self) -> bool {
+        self.protocol == HostProtocol::Rdp
     }
 
-    /// Returns whether this host already has non-empty credentials ready for immediate SSH login.
+    pub fn endpoint(&self) -> String {
+        if self.is_rdp() && !self.rdp.domain.trim().is_empty() {
+            format!(
+                "{}\\{}@{}:{}",
+                self.rdp.domain.trim(),
+                self.username,
+                self.host,
+                self.port
+            )
+        } else {
+            format!("{}@{}:{}", self.username, self.host, self.port)
+        }
+    }
+
+    /// Returns whether this host already has non-empty credentials ready for immediate login.
     pub fn has_usable_credentials(&self) -> bool {
         match &self.auth {
             AuthMethod::Password { password, .. } => !password.trim().is_empty(),
-            AuthMethod::PrivateKey { key_path, .. } => !key_path.trim().is_empty(),
+            AuthMethod::PrivateKey { key_path, .. } => {
+                !self.is_rdp() && !key_path.trim().is_empty()
+            }
             AuthMethod::SshAgent => false,
         }
     }
 
-    /// Case-insensitive substring match against display name, host, region tag, and OS hint.
+    /// Case-insensitive substring match against display name, host, protocol, region tag, and OS hint.
     pub fn matches_query(&self, normalized_query: &str) -> bool {
         normalized_query.is_empty()
             || self.name.to_ascii_lowercase().contains(normalized_query)
             || self.host.to_ascii_lowercase().contains(normalized_query)
+            || self
+                .protocol
+                .short_badge()
+                .to_ascii_lowercase()
+                .contains(normalized_query)
             || self
                 .region_tag
                 .to_ascii_lowercase()

@@ -8,7 +8,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use snshell_core::{AuthMethod, HostProfile, SessionKind, UNGROUPED_GROUP_ID};
+use snshell_core::{
+    AuthMethod, HostProfile, HostProtocol, RdpDisplayMode, SessionKind, UNGROUPED_GROUP_ID,
+};
 
 use crate::{palette::ArcPalette, workbench::SnShellWorkbench};
 
@@ -21,10 +23,10 @@ pub enum InlineGroupMode {
     ConfirmDelete,
 }
 
-/// State backing the monochrome Add / Edit SSH Host modal card (with inline group CRUD,
-/// independent password / key-path / passphrase inputs, Save vs Save & Connect, and 2-step delete confirmation).
+/// State backing the monochrome Add / Edit Remote Host (SSH / Windows RDP) modal card.
 pub struct HostEditorModal {
     pub editing_id: Option<String>,
+    pub protocol: HostProtocol,
     pub group_id: String,
     pub group_dropdown_open: bool,
     pub group_search_input: Entity<InputState>,
@@ -38,6 +40,11 @@ pub struct HostEditorModal {
     pub host_input: Entity<InputState>,
     pub port_input: Entity<InputState>,
     pub user_input: Entity<InputState>,
+    pub rdp_domain_input: Entity<InputState>,
+    pub rdp_display_mode: RdpDisplayMode,
+    pub rdp_share_clipboard: bool,
+    pub rdp_share_drives: bool,
+    pub rdp_admin_console: bool,
     pub password_input: Entity<InputState>,
     pub key_path_input: Entity<InputState>,
     pub passphrase_input: Entity<InputState>,
@@ -62,12 +69,14 @@ impl HostEditorModal {
             s
         });
         let user_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("root");
+            let mut s = InputState::new(window, cx).placeholder("root / Administrator");
             s.set_value("root", window, cx);
             s
         });
+        let rdp_domain_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("可选，本地账户留空"));
         let password_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入 SSH 登录密码"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入远程登录密码"));
         let key_path_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder("例如: ~/.ssh/id_ed25519 或点击右侧浏览...");
@@ -85,6 +94,7 @@ impl HostEditorModal {
 
         Self {
             editing_id: None,
+            protocol: HostProtocol::Ssh,
             group_id: default_group_id,
             group_dropdown_open: false,
             group_search_input,
@@ -98,6 +108,11 @@ impl HostEditorModal {
             host_input,
             port_input,
             user_input,
+            rdp_domain_input,
+            rdp_display_mode: RdpDisplayMode::Fullscreen,
+            rdp_share_clipboard: true,
+            rdp_share_drives: false,
+            rdp_admin_console: false,
             password_input,
             key_path_input,
             passphrase_input,
@@ -109,13 +124,15 @@ impl HostEditorModal {
 
     pub fn new_prefilled(
         default_group_id: String,
+        protocol: HostProtocol,
         username: &str,
         host: &str,
         port: u16,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let modal = Self::new_blank(default_group_id, window, cx);
+        let mut modal = Self::new_blank(default_group_id, window, cx);
+        modal.protocol = protocol;
         modal
             .host_input
             .update(cx, |s, cx| s.set_value(host, window, cx));
@@ -131,6 +148,11 @@ impl HostEditorModal {
     pub fn from_existing(profile: &HostProfile, window: &mut Window, cx: &mut App) -> Self {
         let mut modal = Self::new_blank(profile.group_id.clone(), window, cx);
         modal.editing_id = Some(profile.id.clone());
+        modal.protocol = profile.protocol;
+        modal.rdp_display_mode = profile.rdp.display_mode;
+        modal.rdp_share_clipboard = profile.rdp.share_clipboard;
+        modal.rdp_share_drives = profile.rdp.share_drives;
+        modal.rdp_admin_console = profile.rdp.admin_console;
 
         modal
             .name_input
@@ -144,6 +166,9 @@ impl HostEditorModal {
         modal
             .user_input
             .update(cx, |s, cx| s.set_value(&profile.username, window, cx));
+        modal
+            .rdp_domain_input
+            .update(cx, |s, cx| s.set_value(&profile.rdp.domain, window, cx));
         modal.remote_dir_input.update(cx, |s, cx| {
             s.set_value(&profile.default_remote_dir, window, cx)
         });
@@ -160,7 +185,7 @@ impl HostEditorModal {
                 key_path,
                 passphrase,
             } => {
-                modal.use_private_key = true;
+                modal.use_private_key = !profile.is_rdp();
                 modal
                     .key_path_input
                     .update(cx, |s, cx| s.set_value(key_path, window, cx));
@@ -186,12 +211,18 @@ pub fn render_host_editor_modal(
 ) -> AnyElement {
     let is_editing = modal.editing_id.is_some();
     let editing_id_for_del = modal.editing_id.clone();
-    let is_host_tab_open = modal.editing_id.as_deref().is_some_and(|hid| {
-        workbench.tabs.iter().any(|t| {
-            matches!(&t.descriptor.kind, SessionKind::SshRemote { host_id } if host_id == hid)
-        })
-    });
-    let use_key = modal.use_private_key;
+    let is_rdp = modal.protocol == HostProtocol::Rdp;
+    let rdp_display_mode = modal.rdp_display_mode;
+    let rdp_share_clipboard = modal.rdp_share_clipboard;
+    let rdp_share_drives = modal.rdp_share_drives;
+    let rdp_admin_console = modal.rdp_admin_console;
+    let is_host_tab_open = !is_rdp
+        && modal.editing_id.as_deref().is_some_and(|hid| {
+            workbench.tabs.iter().any(|t| {
+                matches!(&t.descriptor.kind, SessionKind::SshRemote { host_id } if host_id == hid)
+            })
+        });
+    let use_key = !is_rdp && modal.use_private_key;
     let remember_pwd = modal.remember_password;
     let confirm_delete_host = modal.confirm_delete_host;
     let dropdown_open = modal.group_dropdown_open;
@@ -438,9 +469,10 @@ pub fn render_host_editor_modal(
                     .id("host-modal-card")
                     .occlude()
                     .cursor_default()
-                    .w(px(496.))
-                    .p_5()
-                    .gap_3p5()
+                    .w(px(504.))
+                    .px_5()
+                    .py_4()
+                    .gap_3()
                     .rounded(px(12.))
                     .border_1()
                     .border_color(pal.canvas_ring)
@@ -477,9 +509,9 @@ pub fn render_host_editor_modal(
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.ink_primary)
                                             .child(if is_editing {
-                                                "编辑 SSH 主机"
+                                                "编辑远程主机"
                                             } else {
-                                                "添加 SSH 主机"
+                                                "新建远程主机"
                                             }),
                                     ),
                             )
@@ -491,6 +523,131 @@ pub fn render_host_editor_modal(
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_host_modal(window, cx);
                                     })),
+                            ),
+                    )
+                    // Protocol Switcher (SSH Terminal vs Windows Native RDP)
+                    .child(
+                        h_flex()
+                            .p(px(3.))
+                            .gap_1()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(pal.subtle_line)
+                            .bg(pal.field_bg)
+                            .child(
+                                h_flex()
+                                    .id("modal-proto-ssh")
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .h(px(28.))
+                                    .rounded(px(6.))
+                                    .justify_center()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(!is_rdp, |d| {
+                                        d.bg(pal.ink_primary).text_color(pal.canvas_bg)
+                                    })
+                                    .when(is_rdp, |d| {
+                                        d.text_color(pal.ink_secondary)
+                                            .hover(move |s| s.bg(pal.pill_hover).text_color(pal.ink_primary))
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(m) = &mut this.host_modal
+                                            && m.protocol != HostProtocol::Ssh
+                                        {
+                                            m.protocol = HostProtocol::Ssh;
+                                            m.validation_error = None;
+                                            let cur_port =
+                                                m.port_input.read(cx).value().trim().to_string();
+                                            if cur_port.is_empty() || cur_port == "3389" {
+                                                m.port_input.update(cx, |s, cx| {
+                                                    s.set_value("22", window, cx);
+                                                });
+                                            }
+                                            let cur_user =
+                                                m.user_input.read(cx).value().trim().to_string();
+                                            if cur_user.is_empty()
+                                                || cur_user.eq_ignore_ascii_case("Administrator")
+                                            {
+                                                m.user_input.update(cx, |s, cx| {
+                                                    s.set_value("root", window, cx);
+                                                });
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::SquareTerminal)
+                                            .size(px(13.5))
+                                            .text_color(if !is_rdp {
+                                                pal.canvas_bg
+                                            } else {
+                                                pal.ink_secondary
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .child("SSH 终端"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("modal-proto-rdp")
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .h(px(28.))
+                                    .rounded(px(6.))
+                                    .justify_center()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(is_rdp, |d| {
+                                        d.bg(pal.ink_primary).text_color(pal.canvas_bg)
+                                    })
+                                    .when(!is_rdp, |d| {
+                                        d.text_color(pal.ink_secondary)
+                                            .hover(move |s| s.bg(pal.pill_hover).text_color(pal.ink_primary))
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(m) = &mut this.host_modal
+                                            && m.protocol != HostProtocol::Rdp
+                                        {
+                                            m.protocol = HostProtocol::Rdp;
+                                            m.use_private_key = false;
+                                            m.validation_error = None;
+                                            let cur_port =
+                                                m.port_input.read(cx).value().trim().to_string();
+                                            if cur_port.is_empty() || cur_port == "22" {
+                                                m.port_input.update(cx, |s, cx| {
+                                                    s.set_value("3389", window, cx);
+                                                });
+                                            }
+                                            let cur_user =
+                                                m.user_input.read(cx).value().trim().to_string();
+                                            if cur_user.is_empty() || cur_user == "root" {
+                                                m.user_input.update(cx, |s, cx| {
+                                                    s.set_value("Administrator", window, cx);
+                                                });
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::ExternalLink)
+                                            .size(px(13.5))
+                                            .text_color(if is_rdp {
+                                                pal.canvas_bg
+                                            } else {
+                                                pal.ink_secondary
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .child("Windows RDP"),
+                                    ),
                             ),
                     )
                     // Group selector + Inline Create / Rename / Delete controls
@@ -945,11 +1102,11 @@ pub fn render_host_editor_modal(
                                 v_flex()
                                     .w(px(92.))
                                     .gap_1()
-                                    .child(field_label("SSH 端口"))
+                                    .child(field_label(if is_rdp { "RDP 端口" } else { "SSH 端口" }))
                                     .child(Input::new(&modal.port_input).small()),
                             ),
                     )
-                    // Username + Default Dir
+                    // Username + (SSH Default Dir OR Windows Domain)
                     .child(
                         h_flex()
                             .gap_2p5()
@@ -960,18 +1117,170 @@ pub fn render_host_editor_modal(
                                     .child(field_label("登录用户名 *"))
                                     .child(Input::new(&modal.user_input).small().cleanable(true)),
                             )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .gap_1()
-                                    .child(field_label("默认远端目录"))
-                                    .child(Input::new(&modal.remote_dir_input).small()),
-                            ),
+                            .when(!is_rdp, |row| {
+                                row.child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(field_label("默认远端目录"))
+                                        .child(Input::new(&modal.remote_dir_input).small()),
+                                )
+                            })
+                            .when(is_rdp, |row| {
+                                row.child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(field_label("域 Domain (可选)"))
+                                        .child(
+                                            Input::new(&modal.rdp_domain_input)
+                                                .small()
+                                                .cleanable(true),
+                                        ),
+                                )
+                            }),
                     )
+                    // Windows RDP Display Mode & Local Resource Redirection
+                    .when(is_rdp, |this| {
+                        let modes = [
+                            ("rdp-mode-full", RdpDisplayMode::Fullscreen),
+                            ("rdp-mode-1080", RdpDisplayMode::Windowed1080p),
+                            ("rdp-mode-900", RdpDisplayMode::Windowed900p),
+                        ];
+                        let mode_pills: Vec<AnyElement> = modes
+                            .into_iter()
+                            .map(|(pill_id, mode)| {
+                                let active = rdp_display_mode == mode;
+                                h_flex()
+                                    .id(pill_id)
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .h(px(27.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(if active {
+                                        pal.ink_primary
+                                    } else {
+                                        pal.subtle_line
+                                    })
+                                    .bg(if active {
+                                        pal.ink_primary
+                                    } else {
+                                        pal.field_bg
+                                    })
+                                    .justify_center()
+                                    .items_center()
+                                    .when(!active, |d| {
+                                        d.hover(move |s| s.border_color(pal.pill_active_border))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(m) = &mut this.host_modal {
+                                            m.rdp_display_mode = mode;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_color(if active {
+                                                pal.canvas_bg
+                                            } else {
+                                                pal.ink_secondary
+                                            })
+                                            .child(mode.label()),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
+
+                        let make_rdp_toggle = |id: &'static str, label: &'static str, on: bool| {
+                            h_flex()
+                                .id(id)
+                                .cursor_pointer()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(if on {
+                                    pal.pill_active_border
+                                } else {
+                                    pal.subtle_line
+                                })
+                                .bg(if on { pal.pill_active } else { pal.field_bg })
+                                .items_center()
+                                .gap_1()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(m) = &mut this.host_modal {
+                                        match id {
+                                            "rdp-opt-clipboard" => {
+                                                m.rdp_share_clipboard = !m.rdp_share_clipboard
+                                            }
+                                            "rdp-opt-drives" => {
+                                                m.rdp_share_drives = !m.rdp_share_drives
+                                            }
+                                            "rdp-opt-admin" => {
+                                                m.rdp_admin_console = !m.rdp_admin_console
+                                            }
+                                            _ => {}
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    Icon::new(if on { IconName::Check } else { IconName::Minus })
+                                        .size(px(11.))
+                                        .text_color(if on { pal.emerald } else { pal.ink_muted }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(if on {
+                                            pal.ink_primary
+                                        } else {
+                                            pal.ink_muted
+                                        })
+                                        .child(label),
+                                )
+                        };
+
+                        this.child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(field_label("桌面窗口与资源挂载"))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(make_rdp_toggle(
+                                                    "rdp-opt-clipboard",
+                                                    "剪贴板",
+                                                    rdp_share_clipboard,
+                                                ))
+                                                .child(make_rdp_toggle(
+                                                    "rdp-opt-drives",
+                                                    "本地磁盘",
+                                                    rdp_share_drives,
+                                                ))
+                                                .child(make_rdp_toggle(
+                                                    "rdp-opt-admin",
+                                                    "/admin",
+                                                    rdp_admin_console,
+                                                )),
+                                        ),
+                                )
+                                .child(h_flex().gap_1p5().children(mode_pills)),
+                        )
+                    })
                     // Auth Method Toggle + Independent Password / Key-Path + Passphrase fields
                     .child(
                         v_flex()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -980,7 +1289,9 @@ pub fn render_host_editor_modal(
                                         h_flex()
                                             .items_center()
                                             .gap_2()
-                                            .child(field_label(if use_key {
+                                            .child(field_label(if is_rdp {
+                                                "Windows 登录密码"
+                                            } else if use_key {
                                                 "私钥文件路径 *"
                                             } else {
                                                 "SSH 登录密码"
@@ -1039,103 +1350,121 @@ pub fn render_host_editor_modal(
                                                 )
                                             }),
                                     )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .id("auth-mode-pwd")
-                                                    .cursor_pointer()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded(px(5.))
-                                                    .border_1()
-                                                    .text_size(px(12.))
-                                                    .bg(if !use_key {
-                                                        pal.ink_primary
-                                                    } else {
-                                                        pal.field_bg
-                                                    })
-                                                    .border_color(if !use_key {
-                                                        pal.ink_primary
-                                                    } else {
-                                                        pal.canvas_ring
-                                                    })
-                                                    .text_color(if !use_key {
-                                                        pal.canvas_bg
-                                                    } else {
-                                                        pal.ink_secondary
-                                                    })
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        if let Some(m) = &mut this.host_modal {
-                                                            m.use_private_key = false;
-                                                            m.validation_error = None;
-                                                            let fh = m
-                                                                .password_input
-                                                                .read(cx)
-                                                                .focus_handle(cx);
-                                                            fh.focus(window, cx);
-                                                            cx.notify();
-                                                        }
-                                                    }))
-                                                    .child("密码"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("auth-mode-key")
-                                                    .cursor_pointer()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded(px(5.))
-                                                    .border_1()
-                                                    .text_size(px(12.))
-                                                    .bg(if use_key {
-                                                        pal.ink_primary
-                                                    } else {
-                                                        pal.field_bg
-                                                    })
-                                                    .border_color(if use_key {
-                                                        pal.ink_primary
-                                                    } else {
-                                                        pal.canvas_ring
-                                                    })
-                                                    .text_color(if use_key {
-                                                        pal.canvas_bg
-                                                    } else {
-                                                        pal.ink_secondary
-                                                    })
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        if let Some(m) = &mut this.host_modal {
-                                                            m.use_private_key = true;
-                                                            m.validation_error = None;
-                                                            if m.key_path_input
-                                                                .read(cx)
-                                                                .value()
-                                                                .trim()
-                                                                .is_empty()
-                                                            {
-                                                                m.key_path_input.update(
-                                                                    cx,
-                                                                    |s, cx| {
-                                                                        s.set_value(
-                                                                            "~/.ssh/id_ed25519",
-                                                                            window,
+                                    .when(is_rdp, |row| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(pal.ink_muted)
+                                                .child("自动注入凭据拉起原生远程桌面"),
+                                        )
+                                    })
+                                    .when(!is_rdp, |row| {
+                                        row.child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .id("auth-mode-pwd")
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded(px(5.))
+                                                        .border_1()
+                                                        .text_size(px(12.))
+                                                        .bg(if !use_key {
+                                                            pal.ink_primary
+                                                        } else {
+                                                            pal.field_bg
+                                                        })
+                                                        .border_color(if !use_key {
+                                                            pal.ink_primary
+                                                        } else {
+                                                            pal.canvas_ring
+                                                        })
+                                                        .text_color(if !use_key {
+                                                            pal.canvas_bg
+                                                        } else {
+                                                            pal.ink_secondary
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                if let Some(m) =
+                                                                    &mut this.host_modal
+                                                                {
+                                                                    m.use_private_key = false;
+                                                                    m.validation_error = None;
+                                                                    let fh = m
+                                                                        .password_input
+                                                                        .read(cx)
+                                                                        .focus_handle(cx);
+                                                                    fh.focus(window, cx);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child("密码"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("auth-mode-key")
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded(px(5.))
+                                                        .border_1()
+                                                        .text_size(px(12.))
+                                                        .bg(if use_key {
+                                                            pal.ink_primary
+                                                        } else {
+                                                            pal.field_bg
+                                                        })
+                                                        .border_color(if use_key {
+                                                            pal.ink_primary
+                                                        } else {
+                                                            pal.canvas_ring
+                                                        })
+                                                        .text_color(if use_key {
+                                                            pal.canvas_bg
+                                                        } else {
+                                                            pal.ink_secondary
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                if let Some(m) =
+                                                                    &mut this.host_modal
+                                                                {
+                                                                    m.use_private_key = true;
+                                                                    m.validation_error = None;
+                                                                    if m.key_path_input
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .trim()
+                                                                        .is_empty()
+                                                                    {
+                                                                        m.key_path_input.update(
                                                                             cx,
+                                                                            |s, cx| {
+                                                                                s.set_value(
+                                                                                    "~/.ssh/id_ed25519",
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
                                                                         );
-                                                                    },
-                                                                );
-                                                            }
-                                                            let fh = m
-                                                                .key_path_input
-                                                                .read(cx)
-                                                                .focus_handle(cx);
-                                                            fh.focus(window, cx);
-                                                            cx.notify();
-                                                        }
-                                                    }))
-                                                    .child("私钥文件"),
-                                            ),
-                                    ),
+                                                                    }
+                                                                    let fh = m
+                                                                        .key_path_input
+                                                                        .read(cx)
+                                                                        .focus_handle(cx);
+                                                                    fh.focus(window, cx);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child("私钥文件"),
+                                                ),
+                                        )
+                                    }),
                             )
                             .when(!use_key, |this| {
                                 this.child(
@@ -1268,7 +1597,11 @@ pub fn render_host_editor_modal(
                                         Button::new("modal-save-connect")
                                             .small()
                                             .primary()
-                                            .tooltip("保存主机配置并立即发起 SSHv2 连接")
+                                            .tooltip(if is_rdp {
+                                                "保存主机配置并立即启动 Windows 原生远程桌面 (mstsc)"
+                                            } else {
+                                                "保存主机配置并立即发起 SSHv2 连接"
+                                            })
                                             .label(if is_editing && is_host_tab_open {
                                                 "保存并重连"
                                             } else {

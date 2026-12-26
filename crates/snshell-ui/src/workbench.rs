@@ -14,8 +14,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use snshell_core::{
-    AppConfig, AuthMethod, ConnectionState, HostProfile, QuickCommand, SessionDescriptor,
-    SessionId, SessionKind, ThemePreference, UNGROUPED_GROUP_ID,
+    AppConfig, AuthMethod, ConnectionState, HostProfile, HostProtocol, QuickCommand, RdpOptions,
+    RdpProcessTracker, SessionDescriptor, SessionId, SessionKind, ThemePreference,
+    UNGROUPED_GROUP_ID, cleanup_rdp_artifacts, delete_rdp_credential, launch_native_rdp,
 };
 use snshell_monitor::ServerSnapshot;
 use snshell_sftp::{RemoteEntry, TransferDirection, TransferQueue, resolve_posix_path};
@@ -176,6 +177,7 @@ pub struct SnShellWorkbench {
     pub config: AppConfig,
     pub tabs: Vec<SessionTabState>,
     pub active_tab_ix: Option<usize>,
+    pub rdp_tracker: RdpProcessTracker,
     pub transfer_queue: TransferQueue,
     pub host_search_input: Entity<InputState>,
     pub quick_connect_input: Entity<InputState>,
@@ -205,8 +207,9 @@ impl SnShellWorkbench {
         let host_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索主机或 IP..."));
         let quick_connect_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("快速连接：输入 user@host:port 或 IP 后回车，例如 root@192.168.1.100:22")
+            InputState::new(window, cx).placeholder(
+                "快速连接：输入 user@host:port、IP 或 rdp://host 后回车，例如 root@192.168.1.100",
+            )
         });
         let sftp_path_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("/root (输入远端目录后回车跳转)"));
@@ -256,7 +259,7 @@ impl SnShellWorkbench {
         let telemetry_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(2500))
+                    .timer(Duration::from_millis(1000))
                     .await;
                 if this
                     .update(cx, |this, cx| {
@@ -273,6 +276,7 @@ impl SnShellWorkbench {
             config,
             tabs,
             active_tab_ix: None,
+            rdp_tracker: RdpProcessTracker::default(),
             transfer_queue: TransferQueue::new(),
             host_search_input,
             quick_connect_input,
@@ -302,20 +306,26 @@ impl SnShellWorkbench {
         self.active_tab_ix.and_then(|ix| self.tabs.get(ix))
     }
 
+    pub fn is_host_active(&self, host_id: &str) -> bool {
+        self.tabs.iter().any(|t| t.host_id == host_id) || self.rdp_tracker.is_active(host_id)
+    }
+
     pub fn trigger_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.quick_connect_input.read(cx).value().trim().to_string();
-        let Some((user, host, port)) = parse_quick_connect_spec(&raw) else {
+        let Some((protocol, user, host, port)) = parse_quick_connect_spec(&raw) else {
             self.open_new_host_modal(window, cx);
             return;
         };
 
-        // If an existing host matches host+port, open it directly!
+        // If an existing host matches protocol+host+port, open it directly!
         if let Some(existing) = self
             .config
             .inventory
             .hosts
             .iter()
-            .find(|h| h.host.eq_ignore_ascii_case(&host) && h.port == port)
+            .find(|h| {
+                h.protocol == protocol && h.host.eq_ignore_ascii_case(&host) && h.port == port
+            })
             .cloned()
         {
             self.quick_connect_input
@@ -326,6 +336,7 @@ impl SnShellWorkbench {
 
         let modal = HostEditorModal::new_prefilled(
             UNGROUPED_GROUP_ID.to_string(),
+            protocol,
             &user,
             &host,
             port,
@@ -712,7 +723,41 @@ impl SnShellWorkbench {
         cx.notify();
     }
 
+    fn launch_rdp_with_profile(&mut self, profile: &HostProfile, cx: &mut Context<Self>) {
+        let _ = self.rdp_tracker.poll_liveness();
+        match launch_native_rdp(profile) {
+            Ok(child) => {
+                self.rdp_tracker.register(profile.id.clone(), child);
+                self.config.inventory.record_recent_host(&profile.id);
+                let _ = self.config.save_default();
+                self.show_clipboard_feedback(
+                    format!("已启动远程桌面「{}」", profile.name),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_clipboard_feedback(format!("启动远程桌面失败: {err}"), cx);
+            }
+        }
+    }
+
     pub fn open_or_focus_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(profile) = self.config.inventory.find_host(host_id).cloned()
+            && profile.is_rdp()
+        {
+            if !profile.has_usable_credentials() {
+                self.open_edit_host_modal(host_id, window, cx);
+                if let Some(modal) = &mut self.host_modal {
+                    modal.validation_error =
+                        Some("请输入 Windows 登录密码后按 Enter 启动远程桌面".into());
+                }
+                cx.notify();
+                return;
+            }
+            self.launch_rdp_with_profile(&profile, cx);
+            return;
+        }
+
         if let Some(existing_ix) = self.tabs.iter().position(|tab| tab.host_id == host_id) {
             self.active_tab_ix = Some(existing_ix);
             let (cols, rows) = self.current_viewport_grid_size();
@@ -744,6 +789,10 @@ impl SnShellWorkbench {
         let Some(profile) = self.config.inventory.find_host(host_id).cloned() else {
             return;
         };
+        if profile.is_rdp() {
+            self.open_or_focus_host(host_id, window, cx);
+            return;
+        }
         if !profile.has_usable_credentials() {
             self.open_edit_host_modal(host_id, window, cx);
             if let Some(modal) = &mut self.host_modal {
@@ -757,13 +806,28 @@ impl SnShellWorkbench {
 
     pub fn copy_host_ssh_command(&mut self, host_id: &str, cx: &mut Context<Self>) {
         if let Some(host) = self.config.inventory.find_host(host_id) {
-            let cmd = if host.port == 22 {
-                format!("ssh {}@{}", host.username, host.host)
+            let (cmd, feedback) = if host.is_rdp() {
+                let target = if host.port == 3389 {
+                    host.host.clone()
+                } else {
+                    format!("{}:{}", host.host, host.port)
+                };
+                let cmd = if host.rdp.admin_console {
+                    format!("mstsc /v:{target} /admin")
+                } else {
+                    format!("mstsc /v:{target}")
+                };
+                (cmd, "已复制 RDP 命令")
             } else {
-                format!("ssh -p {} {}@{}", host.port, host.username, host.host)
+                let cmd = if host.port == 22 {
+                    format!("ssh {}@{}", host.username, host.host)
+                } else {
+                    format!("ssh -p {} {}@{}", host.port, host.username, host.host)
+                };
+                (cmd, "已复制 SSH 命令")
             };
             cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-            self.show_clipboard_feedback("已复制 SSH 命令", cx);
+            self.show_clipboard_feedback(feedback, cx);
         }
     }
 
@@ -779,6 +843,7 @@ impl SnShellWorkbench {
             modal.host_input.clone(),
             modal.port_input.clone(),
             modal.user_input.clone(),
+            modal.rdp_domain_input.clone(),
             modal.password_input.clone(),
             modal.key_path_input.clone(),
             modal.passphrase_input.clone(),
@@ -899,18 +964,21 @@ impl SnShellWorkbench {
     }
 
     /// Default Enter-key submission for HostEditorModal:
-    /// - If editing a host that currently has an active online SSH tab, update metadata without dropping its live terminal;
-    /// - Otherwise, save and immediately initiate an SSH connection.
+    /// - If editing a host that currently has an active online SSH tab (or active RDP window), update metadata without dropping/duplicating the session;
+    /// - Otherwise, save and immediately initiate an SSH or native RDP connection.
     pub fn submit_host_modal_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_editing_live_online = self
-            .host_modal
-            .as_ref()
-            .and_then(|m| m.editing_id.as_deref())
-            .is_some_and(|hid| {
+        let is_editing_live_online = self.host_modal.as_ref().is_some_and(|m| {
+            let Some(hid) = m.editing_id.as_deref() else {
+                return false;
+            };
+            if m.protocol == HostProtocol::Rdp {
+                self.rdp_tracker.is_active(hid)
+            } else {
                 self.tabs
                     .iter()
                     .any(|t| t.host_id == hid && t.current_connection_state().is_online())
-            });
+            }
+        });
         self.save_host_modal(!is_editing_live_online, window, cx);
     }
 
@@ -924,6 +992,9 @@ impl SnShellWorkbench {
             return;
         };
 
+        let protocol = modal.protocol;
+        let is_rdp = protocol == HostProtocol::Rdp;
+
         let host_addr = modal.host_input.read(cx).value().trim().to_string();
         if host_addr.is_empty() {
             modal.validation_error = Some("请填写服务器 IP 或域名".into());
@@ -936,7 +1007,11 @@ impl SnShellWorkbench {
         let port: u16 = match modal.port_input.read(cx).value().trim().parse::<u16>() {
             Ok(p) if p > 0 => p,
             _ => {
-                modal.validation_error = Some("请填写有效的 SSH 端口号 (1~65535)".into());
+                modal.validation_error = Some(if is_rdp {
+                    "请填写有效的 RDP 端口号 (1~65535)".into()
+                } else {
+                    "请填写有效的 SSH 端口号 (1~65535)".into()
+                });
                 let fh = modal.port_input.read(cx).focus_handle(cx);
                 fh.focus(window, cx);
                 cx.notify();
@@ -945,18 +1020,31 @@ impl SnShellWorkbench {
         };
         let username = {
             let u = modal.user_input.read(cx).value().trim().to_string();
-            if u.is_empty() { "root".into() } else { u }
+            if u.is_empty() {
+                protocol.default_username().to_string()
+            } else {
+                u
+            }
         };
         let display_name = {
             let n = modal.name_input.read(cx).value().trim().to_string();
             if n.is_empty() { host_addr.clone() } else { n }
         };
-        let remote_dir = {
+        let remote_dir = if is_rdp {
+            String::new()
+        } else {
             let d = modal.remote_dir_input.read(cx).value().trim().to_string();
             if d.is_empty() { "/root".into() } else { d }
         };
+        let rdp_options = RdpOptions {
+            domain: modal.rdp_domain_input.read(cx).value().trim().to_string(),
+            display_mode: modal.rdp_display_mode,
+            share_clipboard: modal.rdp_share_clipboard,
+            share_drives: modal.rdp_share_drives,
+            admin_console: modal.rdp_admin_console,
+        };
 
-        let (persisted_auth, runtime_auth) = if modal.use_private_key {
+        let (persisted_auth, runtime_auth) = if !is_rdp && modal.use_private_key {
             let key_path = modal.key_path_input.read(cx).value().trim().to_string();
             if key_path.is_empty() {
                 modal.validation_error = Some("请填写或浏览选择私钥文件路径".into());
@@ -979,7 +1067,11 @@ impl SnShellWorkbench {
         } else {
             let password = modal.password_input.read(cx).value().to_string();
             if connect_after_save && password.trim().is_empty() {
-                modal.validation_error = Some("请填写 SSH 登录密码（若暂不连接可点「仅保存」）".into());
+                modal.validation_error = Some(if is_rdp {
+                    "请填写 Windows 登录密码（若暂不连接可点「仅保存」）".into()
+                } else {
+                    "请填写 SSH 登录密码（若暂不连接可点「仅保存」）".into()
+                });
                 let fh = modal.password_input.read(cx).focus_handle(cx);
                 fh.focus(window, cx);
                 cx.notify();
@@ -1001,6 +1093,7 @@ impl SnShellWorkbench {
             (persisted, runtime)
         };
 
+        let remember_password = modal.remember_password;
         let id = modal
             .editing_id
             .clone()
@@ -1017,16 +1110,22 @@ impl SnShellWorkbench {
         let persisted_profile = HostProfile {
             id: id.clone(),
             group_id,
+            protocol,
             name: display_name,
             host: host_addr,
             port,
             username,
-            os_hint: "Linux SSH".into(),
+            os_hint: if is_rdp {
+                "Windows RDP".into()
+            } else {
+                "Linux SSH".into()
+            },
             region_tag: "Live".into(),
             auth: persisted_auth,
             jump_host_id: None,
             default_remote_dir: remote_dir,
             favorite: true,
+            rdp: rdp_options,
             tunnels: existing_tunnels,
         };
 
@@ -1037,8 +1136,25 @@ impl SnShellWorkbench {
         let _ = self.config.save_default();
         self.host_modal = None;
 
+        if is_rdp {
+            // If this host was previously open as an SSH tab and got switched to RDP, close the stale SSH tab
+            if let Some(ix) = self.tabs.iter().position(|t| t.host_id == id) {
+                self.close_tab_at(ix, cx);
+            }
+            if !remember_password && !connect_after_save {
+                delete_rdp_credential(persisted_profile.host.trim(), persisted_profile.port);
+            }
+        }
+
         if connect_after_save {
-            self.connect_host_with_profile(&runtime_profile, window, cx);
+            if is_rdp {
+                if self.active_tab().is_some() {
+                    self.terminal_focus.focus(window, cx);
+                }
+                self.launch_rdp_with_profile(&runtime_profile, cx);
+            } else {
+                self.connect_host_with_profile(&runtime_profile, window, cx);
+            }
         } else {
             // Update tab title/subtitle live in-place if this host already has an open tab
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.host_id == id) {
@@ -1056,11 +1172,13 @@ impl SnShellWorkbench {
     }
 
     pub fn delete_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let deleted_name = self
-            .config
-            .inventory
-            .find_host(host_id)
-            .map(|h| h.name.clone());
+        let deleted_profile = self.config.inventory.find_host(host_id).cloned();
+        if let Some(ref prof) = deleted_profile
+            && prof.is_rdp()
+        {
+            cleanup_rdp_artifacts(prof);
+        }
+        let deleted_name = deleted_profile.map(|h| h.name);
         self.config.inventory.remove_host(host_id);
         let _ = self.config.save_default();
         self.host_modal = None;
@@ -1261,7 +1379,21 @@ impl SnShellWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let rdp_profiles_to_clean: Vec<HostProfile> = if delete_hosts {
+            self.config
+                .inventory
+                .hosts
+                .iter()
+                .filter(|h| h.group_id == group_id && h.is_rdp())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Some(removed_host_ids) = self.config.inventory.remove_group(group_id, delete_hosts) {
+            for prof in &rdp_profiles_to_clean {
+                cleanup_rdp_artifacts(prof);
+            }
             if self.hovered_group_id.as_deref() == Some(group_id) {
                 self.hovered_group_id = None;
             }
@@ -1630,7 +1762,11 @@ impl SnShellWorkbench {
         .detach();
     }
 
-    pub fn refresh_telemetry_tick(&mut self, _cx: &mut Context<Self>) {}
+    pub fn refresh_telemetry_tick(&mut self, cx: &mut Context<Self>) {
+        if self.rdp_tracker.poll_liveness() {
+            cx.notify();
+        }
+    }
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_mode = if cx.theme().is_dark() {
