@@ -139,6 +139,10 @@ impl VteTerminalEngine {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
+    pub fn detected_cwd(&self) -> Option<&str> {
+        self.detected_cwd.as_deref()
+    }
+
     /// Feeds raw PTY / SSH stdout bytes into the VTE state machine and returns any DSR/DA replies.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> (Vec<String>, bool) {
         if let Ok(utf8) = std::str::from_utf8(bytes) {
@@ -203,12 +207,12 @@ impl VteTerminalEngine {
         let cursor_pt = grid.cursor.point;
 
         let default_fg = if is_dark {
-            [236, 241, 250]
+            [238, 238, 238]
         } else {
-            [18, 24, 38]
+            [18, 18, 18]
         };
         let default_bg = if is_dark {
-            [12, 15, 22]
+            [9, 9, 9]
         } else {
             [255, 255, 255]
         };
@@ -246,11 +250,11 @@ impl VteTerminalEngine {
                 }
 
                 if is_cursor {
-                    fg = if is_dark { [10, 14, 20] } else { [255, 255, 255] };
+                    fg = if is_dark { [9, 9, 9] } else { [255, 255, 255] };
                     bg = Some(if is_dark {
-                        [99, 179, 251]
+                        [235, 235, 235]
                     } else {
-                        [37, 99, 235]
+                        [23, 23, 23]
                     });
                 }
 
@@ -437,24 +441,24 @@ fn named_palette(
         match c {
             NamedColor::Foreground | NamedColor::BrightForeground => default_fg,
             NamedColor::Background => default_bg,
-            NamedColor::Cursor => [99, 179, 251],
-            NamedColor::Black | NamedColor::DimBlack => [38, 46, 62],
+            NamedColor::Cursor => [235, 235, 235],
+            NamedColor::Black | NamedColor::DimBlack => [38, 38, 38],
             NamedColor::Red | NamedColor::DimRed => [244, 104, 114],
             NamedColor::Green | NamedColor::DimGreen => [74, 222, 144],
             NamedColor::Yellow | NamedColor::DimYellow => [248, 198, 92],
-            NamedColor::Blue | NamedColor::DimBlue => [96, 172, 252],
+            NamedColor::Blue | NamedColor::DimBlue => [110, 174, 248],
             NamedColor::Magenta | NamedColor::DimMagenta => [206, 142, 250],
             NamedColor::Cyan | NamedColor::DimCyan => [78, 218, 236],
-            NamedColor::White | NamedColor::DimWhite => [216, 224, 238],
-            NamedColor::BrightBlack => [138, 152, 176],
+            NamedColor::White | NamedColor::DimWhite => [224, 224, 224],
+            NamedColor::BrightBlack => [138, 138, 138],
             NamedColor::BrightRed => [255, 132, 140],
             NamedColor::BrightGreen => [110, 242, 168],
             NamedColor::BrightYellow => [255, 218, 122],
-            NamedColor::BrightBlue => [132, 196, 255],
+            NamedColor::BrightBlue => [146, 198, 255],
             NamedColor::BrightMagenta => [224, 172, 255],
             NamedColor::BrightCyan => [120, 236, 250],
-            NamedColor::BrightWhite => [250, 252, 255],
-            NamedColor::DimForeground => [170, 182, 202],
+            NamedColor::BrightWhite => [250, 250, 250],
+            NamedColor::DimForeground => [168, 168, 168],
         }
     } else {
         match c {

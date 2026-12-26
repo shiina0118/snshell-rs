@@ -129,9 +129,9 @@ pub fn render_terminal_pane(
     let show_sftp = workbench.config.layout.show_sftp_panel;
     let is_demo = matches!(active_tab.backend, SessionBackend::DemoSandbox { .. });
     let demo_host_id = match &active_tab.backend {
-        SessionBackend::DemoSandbox { host_id, .. } => Some(host_id.clone()),
-        SessionBackend::LiveSsh { host_id, .. } => Some(host_id.clone()),
-        SessionBackend::LocalPty(_) => None,
+        SessionBackend::DemoSandbox { host_id, .. } | SessionBackend::LiveSsh { host_id, .. } => {
+            Some(host_id.clone())
+        }
     };
     let is_ssh = demo_host_id.is_some();
 
@@ -374,7 +374,7 @@ pub fn render_terminal_pane(
                     cx.notify();
                 }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if this.host_modal.is_some() {
+                    if this.host_modal.is_some() || this.group_modal.is_some() {
                         return;
                     }
                     if event.keystroke.modifiers.control

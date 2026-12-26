@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+/// Sentinel `group_id` for top-level (ungrouped) hosts rendered outside any group folder.
+pub const UNGROUPED_GROUP_ID: &str = "";
+
 /// Authentication strategies supported by an SSH host profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthMethod {
@@ -64,6 +67,7 @@ pub struct HostGroup {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostProfile {
     pub id: String,
+    #[serde(default)]
     pub group_id: String,
     pub name: String,
     pub host: String,
@@ -85,6 +89,18 @@ impl HostProfile {
     pub fn endpoint(&self) -> String {
         format!("{}@{}:{}", self.username, self.host, self.port)
     }
+
+    /// Case-insensitive substring match against display name, host, region tag, and OS hint.
+    pub fn matches_query(&self, normalized_query: &str) -> bool {
+        normalized_query.is_empty()
+            || self.name.to_ascii_lowercase().contains(normalized_query)
+            || self.host.to_ascii_lowercase().contains(normalized_query)
+            || self
+                .region_tag
+                .to_ascii_lowercase()
+                .contains(normalized_query)
+            || self.os_hint.to_ascii_lowercase().contains(normalized_query)
+    }
 }
 
 /// Reusable quick command snippet shown in the terminal toolbar / command drawer.
@@ -102,11 +118,95 @@ pub struct HostInventory {
     pub groups: Vec<HostGroup>,
     pub hosts: Vec<HostProfile>,
     pub quick_commands: Vec<QuickCommand>,
+    #[serde(default)]
+    pub recent_host_ids: Vec<String>,
 }
 
 impl HostInventory {
     pub fn find_host(&self, host_id: &str) -> Option<&HostProfile> {
         self.hosts.iter().find(|h| h.id == host_id)
+    }
+
+    pub fn find_group(&self, group_id: &str) -> Option<&HostGroup> {
+        self.groups.iter().find(|g| g.id == group_id)
+    }
+
+    /// Creates and appends a new host group, returning the created group.
+    pub fn create_group(&mut self, name: impl Into<String>, description: impl Into<String>) -> HostGroup {
+        let base_id = format!("grp-{}", crate::SessionId::new().0);
+        let group = HostGroup {
+            id: base_id,
+            name: name.into().trim().to_string(),
+            description: description.into().trim().to_string(),
+            expanded: true,
+        };
+        self.groups.push(group.clone());
+        group
+    }
+
+    /// Renames an existing host group (and optionally updates its description).
+    pub fn rename_group(
+        &mut self,
+        group_id: &str,
+        new_name: impl Into<String>,
+        new_description: Option<String>,
+    ) -> bool {
+        let trimmed = new_name.into().trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(grp) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            grp.name = trimmed;
+            if let Some(desc) = new_description {
+                grp.description = desc.trim().to_string();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes a custom host group.
+    ///
+    /// When `delete_hosts` is `false`, any hosts belonging to the removed group are
+    /// moved to top-level ungrouped (`UNGROUPED_GROUP_ID`). Returns removed host IDs.
+    pub fn remove_group(&mut self, group_id: &str, delete_hosts: bool) -> Option<Vec<String>> {
+        let pos = self.groups.iter().position(|g| g.id == group_id)?;
+        self.groups.remove(pos);
+
+        let mut removed_host_ids = Vec::new();
+        if delete_hosts {
+            self.hosts.retain(|h| {
+                if h.group_id == group_id {
+                    removed_host_ids.push(h.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            self.recent_host_ids
+                .retain(|rid| !removed_host_ids.contains(rid));
+        } else {
+            for host in &mut self.hosts {
+                if host.group_id == group_id {
+                    host.group_id = UNGROUPED_GROUP_ID.to_string();
+                }
+            }
+        }
+
+        Some(removed_host_ids)
+    }
+
+    /// Returns top-level hosts that do not belong to any custom group (matching `query`).
+    pub fn ungrouped_hosts<'a>(&'a self, query: &str) -> Vec<&'a HostProfile> {
+        let normalized = query.trim().to_ascii_lowercase();
+        self.hosts
+            .iter()
+            .filter(|h| {
+                h.group_id.is_empty() || !self.groups.iter().any(|g| g.id == h.group_id)
+            })
+            .filter(|h| h.matches_query(&normalized))
+            .collect()
     }
 
     pub fn upsert_host(&mut self, profile: HostProfile) {
@@ -119,22 +219,45 @@ impl HostInventory {
 
     pub fn remove_host(&mut self, host_id: &str) {
         self.hosts.retain(|h| h.id != host_id);
+        self.recent_host_ids.retain(|id| id != host_id);
+    }
+
+    /// Records a host as most-recently connected (deduplicated, capped at 8 entries).
+    pub fn record_recent_host(&mut self, host_id: &str) {
+        self.recent_host_ids.retain(|id| id != host_id);
+        self.recent_host_ids.insert(0, host_id.to_string());
+        self.recent_host_ids.truncate(8);
+    }
+
+    /// Returns recently connected hosts in recency order, backfilled with favorite/other hosts.
+    pub fn recent_or_suggested_hosts(&self, limit: usize) -> Vec<&HostProfile> {
+        let mut out: Vec<&HostProfile> = Vec::new();
+        for rid in &self.recent_host_ids {
+            if let Some(h) = self.find_host(rid)
+                && !out.iter().any(|existing| existing.id == h.id)
+            {
+                out.push(h);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        for h in &self.hosts {
+            if !out.iter().any(|existing| existing.id == h.id) {
+                out.push(h);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     pub fn hosts_in_group<'a>(&'a self, group_id: &str, query: &str) -> Vec<&'a HostProfile> {
         let normalized = query.trim().to_ascii_lowercase();
         self.hosts
             .iter()
-            .filter(|h| h.group_id == group_id)
-            .filter(|h| {
-                if normalized.is_empty() {
-                    return true;
-                }
-                h.name.to_ascii_lowercase().contains(&normalized)
-                    || h.host.to_ascii_lowercase().contains(&normalized)
-                    || h.region_tag.to_ascii_lowercase().contains(&normalized)
-                    || h.os_hint.to_ascii_lowercase().contains(&normalized)
-            })
+            .filter(|h| h.group_id == group_id && h.matches_query(&normalized))
             .collect()
     }
 
@@ -285,6 +408,7 @@ impl HostInventory {
             groups,
             hosts,
             quick_commands,
+            recent_host_ids: Vec::new(),
         }
     }
 }

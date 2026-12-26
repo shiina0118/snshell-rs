@@ -8,7 +8,7 @@ use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 use snshell_core::{AppConfig, ThemePreference};
 use snshell_ui::{
-    CloseActiveTab, NewLocalTab, SnShellWorkbench, ToggleHostSidebar, ToggleSftpDrawer,
+    CloseActiveTab, NewHostConnection, SnShellWorkbench, ToggleHostSidebar, ToggleSftpDrawer,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -24,7 +24,7 @@ fn init_tracing() {
 
 fn main() {
     init_tracing();
-    tracing::info!("Starting SnShell-RS Phase 1 (Live ConPTY + russh SSHv2 · High-Contrast Arc UI)...");
+    tracing::info!("Starting SnShell-RS (Monochrome Arc UI + live russh SSHv2)...");
 
     let config = AppConfig::load_or_default();
 
@@ -42,7 +42,7 @@ fn main() {
                 KeyBinding::new("ctrl-q", QuitApp, None),
                 KeyBinding::new("ctrl-b", ToggleHostSidebar, None),
                 KeyBinding::new("ctrl-e", ToggleSftpDrawer, None),
-                KeyBinding::new("ctrl-t", NewLocalTab, None),
+                KeyBinding::new("ctrl-t", NewHostConnection, None),
                 KeyBinding::new("ctrl-w", CloseActiveTab, None),
             ]);
             cx.on_action(|_: &QuitApp, cx| cx.quit());

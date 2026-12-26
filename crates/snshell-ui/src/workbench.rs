@@ -11,17 +11,17 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use snshell_core::{
     AppConfig, AuthMethod, ConnectionState, HostProfile, SessionDescriptor, SessionId, SessionKind,
-    ThemePreference,
+    ThemePreference, UNGROUPED_GROUP_ID,
 };
 use snshell_monitor::ServerSnapshot;
 use snshell_sftp::{RemoteEntry, TransferQueue, TransferStatus, VirtualRemoteFs};
 use snshell_ssh::{LiveSshSession, TunnelRegistry};
-use snshell_terminal::{
-    LiveLocalPtySession, LocalShellFlavor, SharedTerminalState, TerminalRenderSnapshot,
-};
+use snshell_terminal::{SharedTerminalState, TerminalRenderSnapshot};
 
 use crate::{
-    host_form::{HostEditorModal, render_host_editor_modal},
+    group_form::{GroupEditorModal, render_group_editor_modal},
+    home_view::{parse_quick_connect_spec, render_home_dashboard},
+    host_form::{HostEditorModal, InlineGroupMode, render_host_editor_modal},
     host_panel::render_host_panel,
     monitor_panel::render_micro_status_bar,
     palette::ArcPalette,
@@ -34,15 +34,13 @@ actions!(
     [
         ToggleHostSidebar,
         ToggleSftpDrawer,
-        NewLocalTab,
+        NewHostConnection,
         CloseActiveTab
     ]
 );
 
 /// Concrete session execution backend backing a workbench tab.
 pub enum SessionBackend {
-    /// Real local Windows ConPTY process (`powershell.exe` / `cmd.exe` / `wsl.exe`).
-    LocalPty(LiveLocalPtySession),
     /// Real async `russh` SSHv2 multiplexed PTY + `/proc` telemetry session.
     LiveSsh {
         host_id: String,
@@ -68,49 +66,6 @@ pub struct SessionTabState {
 }
 
 impl SessionTabState {
-    pub fn spawn_local_powershell(index: usize) -> Self {
-        let title = if index == 1 {
-            "本地 PowerShell".to_string()
-        } else {
-            format!("本地 PowerShell #{index}")
-        };
-
-        let backend = match LiveLocalPtySession::spawn(LocalShellFlavor::PowerShell, 118, 30) {
-            Ok(pty) => SessionBackend::LocalPty(pty),
-            Err(err) => {
-                let fallback = SharedTerminalState::new(118, 30);
-                let _ = fallback.ingest(
-                    format!("\x1b[1;31m启动本地 ConPTY 失败: {err}\x1b[0m\r\n").as_bytes(),
-                );
-                SessionBackend::DemoSandbox {
-                    host_id: String::new(),
-                    term: fallback,
-                    line_buf: String::new(),
-                    demo_snapshot: ServerSnapshot::demo_for_host("local", "127.0.0.1", "Windows", 0),
-                }
-            }
-        };
-
-        Self {
-            descriptor: SessionDescriptor {
-                id: SessionId::new(),
-                title,
-                subtitle: "Windows PowerShell · 本地真实 ConPTY 终端".into(),
-                kind: SessionKind::LocalShell {
-                    shell_name: "powershell.exe".into(),
-                },
-                state: ConnectionState::Connected { latency_ms: 1 },
-                follow_terminal_cwd: false,
-                current_dir: "D:\\snshell-rs".into(),
-            },
-            backend,
-            sftp_dir: "/".into(),
-            sftp_entries: VirtualRemoteFs::list_dir("/"),
-            tunnels: TunnelRegistry::default(),
-            last_rendered_rev: 0,
-        }
-    }
-
     pub fn from_host(host: &HostProfile, tick: u64) -> Self {
         let initial_dir = host.default_remote_dir.clone();
         let sftp_entries = VirtualRemoteFs::list_dir(&initial_dir);
@@ -184,7 +139,6 @@ impl SessionTabState {
 
     pub fn shared_terminal(&self) -> &Arc<SharedTerminalState> {
         match &self.backend {
-            SessionBackend::LocalPty(pty) => &pty.shared,
             SessionBackend::LiveSsh { session, .. } => &session.terminal,
             SessionBackend::DemoSandbox { term, .. } => term,
         }
@@ -221,13 +175,6 @@ impl SessionTabState {
 
     pub fn current_connection_state(&self) -> ConnectionState {
         match &self.backend {
-            SessionBackend::LocalPty(pty) => {
-                if pty.shared.exited.load(std::sync::atomic::Ordering::Acquire) {
-                    ConnectionState::Disconnected
-                } else {
-                    ConnectionState::Connected { latency_ms: 1 }
-                }
-            }
             SessionBackend::LiveSsh { session, .. } => session.current_state(),
             SessionBackend::DemoSandbox { .. } => self.descriptor.state.clone(),
         }
@@ -235,7 +182,6 @@ impl SessionTabState {
 
     pub fn current_snapshot(&self) -> Option<ServerSnapshot> {
         match &self.backend {
-            SessionBackend::LocalPty(_) => None,
             SessionBackend::LiveSsh { session, .. } => session.latest_snapshot(),
             SessionBackend::DemoSandbox { demo_snapshot, .. } => Some(demo_snapshot.clone()),
         }
@@ -243,7 +189,6 @@ impl SessionTabState {
 
     pub fn transport_summary(&self) -> &'static str {
         match &self.backend {
-            SessionBackend::LocalPty(_) => "· Windows ConPTY (portable-pty + alacritty VTE)",
             SessionBackend::LiveSsh { .. } => "· SSHv2 ChaCha20-Poly1305 (nordisk-russh)",
             SessionBackend::DemoSandbox { .. } => "· 示例沙箱 (点击右上角填写凭据可连真实服务器)",
         }
@@ -251,10 +196,6 @@ impl SessionTabState {
 
     pub fn send_input(&mut self, bytes: &[u8]) -> Option<String> {
         match &mut self.backend {
-            SessionBackend::LocalPty(pty) => {
-                pty.write_input(bytes);
-                None
-            }
             SessionBackend::LiveSsh { session, .. } => {
                 session.write_input(bytes);
                 None
@@ -315,18 +256,22 @@ impl SessionTabState {
     }
 }
 
-/// Root GPUI Kit Workbench View (Phase 1: Live ConPTY + Live russh SSHv2 + High-Contrast Arc UI).
+/// Root GPUI Kit Workbench View (Quick-Launch Home + Live russh SSHv2 + Monochrome Arc UI).
 pub struct SnShellWorkbench {
     pub config: AppConfig,
     pub tabs: Vec<SessionTabState>,
-    pub active_tab_ix: usize,
+    pub active_tab_ix: Option<usize>,
     pub sample_tick: u64,
-    pub local_tab_seq: usize,
     pub transfer_queue: TransferQueue,
     pub host_search_input: Entity<InputState>,
+    pub quick_connect_input: Entity<InputState>,
     pub host_filter_query: String,
+    pub hovered_group_id: Option<String>,
+    pub hovered_host_id: Option<String>,
+    pub open_host_menu_id: Option<String>,
     pub terminal_focus: FocusHandle,
     pub host_modal: Option<HostEditorModal>,
+    pub group_modal: Option<GroupEditorModal>,
     _subscriptions: Vec<Subscription>,
     _frame_pump_task: Task<()>,
     _telemetry_task: Task<()>,
@@ -336,8 +281,11 @@ impl SnShellWorkbench {
     pub fn new(config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let host_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索主机或 IP..."));
+        let quick_connect_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("快速连接：输入 user@host:port 或 IP 后回车，例如 root@192.168.1.100:22")
+        });
         let terminal_focus = cx.focus_handle();
-        terminal_focus.focus(window, cx);
 
         let search_sub = cx.subscribe(&host_search_input, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -346,12 +294,14 @@ impl SnShellWorkbench {
             }
         });
 
-        // Tab #1 on launch: Real live Windows PowerShell ConPTY!
-        let mut tabs = vec![SessionTabState::spawn_local_powershell(1)];
-        // Also open any user-configured real SSH host or first sample tab in background
-        if let Some(first_host) = config.inventory.hosts.first() {
-            tabs.push(SessionTabState::from_host(first_host, 0));
-        }
+        let quick_sub = cx.subscribe_in(&quick_connect_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.trigger_quick_connect(window, cx);
+            }
+        });
+
+        // Launch directly onto the Quick-Launch & Recent Connections dashboard (no unwanted local PowerShell tab)
+        let tabs = Vec::new();
 
         // High-frequency 30ms VTE dirty-revision watcher (zero redraws when terminal output is idle!)
         let frame_pump_task = cx.spawn(async move |this, cx| {
@@ -387,25 +337,72 @@ impl SnShellWorkbench {
         Self {
             config,
             tabs,
-            active_tab_ix: 0,
+            active_tab_ix: None,
             sample_tick: 0,
-            local_tab_seq: 1,
             transfer_queue: TransferQueue::sample_queue(),
             host_search_input,
+            quick_connect_input,
             host_filter_query: String::new(),
+            hovered_group_id: None,
+            hovered_host_id: None,
+            open_host_menu_id: None,
             terminal_focus,
             host_modal: None,
-            _subscriptions: vec![search_sub],
+            group_modal: None,
+            _subscriptions: vec![search_sub, quick_sub],
             _frame_pump_task: frame_pump_task,
             _telemetry_task: telemetry_task,
         }
     }
 
     pub fn active_tab(&self) -> Option<&SessionTabState> {
-        self.tabs.get(self.active_tab_ix)
+        self.active_tab_ix.and_then(|ix| self.tabs.get(ix))
+    }
+
+    pub fn trigger_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.quick_connect_input.read(cx).value().trim().to_string();
+        let Some((user, host, port)) = parse_quick_connect_spec(&raw) else {
+            self.open_new_host_modal(window, cx);
+            return;
+        };
+
+        // If an existing host matches host+port, open it directly!
+        if let Some(existing) = self
+            .config
+            .inventory
+            .hosts
+            .iter()
+            .find(|h| h.host.eq_ignore_ascii_case(&host) && h.port == port)
+            .cloned()
+        {
+            self.quick_connect_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.open_or_focus_host(&existing.id, window, cx);
+            return;
+        }
+
+        let modal = HostEditorModal::new_prefilled(
+            UNGROUPED_GROUP_ID.to_string(),
+            &user,
+            &host,
+            port,
+            window,
+            cx,
+        );
+        let focus = modal.secret_input.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+        self.group_modal = None;
+        self.open_host_menu_id = None;
+        self.host_modal = Some(modal);
+        self.quick_connect_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
     }
 
     fn poll_live_terminal_updates(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            return;
+        }
         let mut dirty = false;
         for tab in &mut self.tabs {
             let rev = tab.shared_terminal().current_revision();
@@ -413,14 +410,14 @@ impl SnShellWorkbench {
                 tab.last_rendered_rev = rev;
                 dirty = true;
 
-                // Sync remote shell OSC-7 / prompt title CWD changes into SFTP Path Follow
+                // Sync remote shell OSC-7 / prompt title CWD changes into SFTP Path Follow (O(1), zero grid snapshot)
                 if tab.descriptor.follow_terminal_cwd {
                     let detected = tab
                         .shared_terminal()
                         .engine
                         .lock()
                         .ok()
-                        .and_then(|eng| eng.snapshot(true).detected_cwd);
+                        .and_then(|eng| eng.detected_cwd().map(str::to_string));
                     if let Some(snap_cwd) = detected
                         && snap_cwd != tab.sftp_dir
                     {
@@ -443,7 +440,9 @@ impl SnShellWorkbench {
     }
 
     pub fn send_bytes_to_active_tab(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get_mut(self.active_tab_ix) {
+        if let Some(ix) = self.active_tab_ix
+            && let Some(tab) = self.tabs.get_mut(ix)
+        {
             if let Some(new_cwd) = tab.send_input(bytes)
                 && tab.descriptor.follow_terminal_cwd
             {
@@ -477,7 +476,9 @@ impl SnShellWorkbench {
     }
 
     pub fn scroll_active_terminal(&mut self, delta_lines: i32, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active_tab_ix) {
+        if let Some(ix) = self.active_tab_ix
+            && let Some(tab) = self.tabs.get(ix)
+        {
             if let Ok(mut eng) = tab.shared_terminal().engine.lock() {
                 eng.scroll_lines(delta_lines);
             }
@@ -486,11 +487,14 @@ impl SnShellWorkbench {
         }
     }
 
-    pub fn open_or_focus_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
+    pub fn open_or_focus_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(existing_ix) = self.tabs.iter().position(|tab| {
             matches!(&tab.descriptor.kind, SessionKind::SshRemote { host_id: id } if id == host_id)
         }) {
-            self.active_tab_ix = existing_ix;
+            self.active_tab_ix = Some(existing_ix);
+            self.config.inventory.record_recent_host(host_id);
+            let _ = self.config.save_default();
+            self.terminal_focus.focus(window, cx);
             cx.notify();
             return;
         }
@@ -498,7 +502,10 @@ impl SnShellWorkbench {
         if let Some(profile) = self.config.inventory.find_host(host_id).cloned() {
             self.tabs
                 .push(SessionTabState::from_host(&profile, self.sample_tick));
-            self.active_tab_ix = self.tabs.len() - 1;
+            self.active_tab_ix = Some(self.tabs.len() - 1);
+            self.config.inventory.record_recent_host(host_id);
+            let _ = self.config.save_default();
+            self.terminal_focus.focus(window, cx);
             cx.notify();
         }
     }
@@ -511,27 +518,35 @@ impl SnShellWorkbench {
             matches!(&tab.descriptor.kind, SessionKind::SshRemote { host_id: id } if id == host_id)
         }) {
             self.tabs[ix] = SessionTabState::from_host(&profile, self.sample_tick);
-            self.active_tab_ix = ix;
+            self.active_tab_ix = Some(ix);
         } else {
             self.tabs
                 .push(SessionTabState::from_host(&profile, self.sample_tick));
-            self.active_tab_ix = self.tabs.len() - 1;
+            self.active_tab_ix = Some(self.tabs.len() - 1);
         }
+        self.config.inventory.record_recent_host(host_id);
+        let _ = self.config.save_default();
         self.terminal_focus.focus(window, cx);
         cx.notify();
     }
 
+    pub fn copy_host_ssh_command(&self, host_id: &str, cx: &mut Context<Self>) {
+        if let Some(host) = self.config.inventory.find_host(host_id) {
+            let cmd = if host.port == 22 {
+                format!("ssh {}@{}", host.username, host.host)
+            } else {
+                format!("ssh -p {} {}@{}", host.port, host.username, host.host)
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+        }
+    }
+
     pub fn open_new_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let default_grp = self
-            .config
-            .inventory
-            .groups
-            .first()
-            .map(|g| g.id.clone())
-            .unwrap_or_else(|| "grp-prod".into());
-        let modal = HostEditorModal::new_blank(default_grp, window, cx);
+        let modal = HostEditorModal::new_blank(UNGROUPED_GROUP_ID.to_string(), window, cx);
         let focus = modal.host_input.read(cx).focus_handle(cx);
         focus.focus(window, cx);
+        self.group_modal = None;
+        self.open_host_menu_id = None;
         self.host_modal = Some(modal);
         cx.notify();
     }
@@ -546,6 +561,8 @@ impl SnShellWorkbench {
             let modal = HostEditorModal::from_existing(&profile, window, cx);
             let focus = modal.secret_input.read(cx).focus_handle(cx);
             focus.focus(window, cx);
+            self.group_modal = None;
+            self.open_host_menu_id = None;
             self.host_modal = Some(modal);
             cx.notify();
         }
@@ -553,7 +570,9 @@ impl SnShellWorkbench {
 
     pub fn close_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_modal = None;
-        self.terminal_focus.focus(window, cx);
+        if self.active_tab().is_some() {
+            self.terminal_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -651,35 +670,175 @@ impl SnShellWorkbench {
         self.config.inventory.remove_host(host_id);
         let _ = self.config.save_default();
         self.host_modal = None;
+        if self.hovered_host_id.as_deref() == Some(host_id) {
+            self.hovered_host_id = None;
+        }
+        if self.open_host_menu_id.as_deref() == Some(host_id) {
+            self.open_host_menu_id = None;
+        }
         if let Some(ix) = self.tabs.iter().position(|tab| {
             matches!(&tab.descriptor.kind, SessionKind::SshRemote { host_id: id } if id == host_id)
-        }) && self.tabs.len() > 1
-        {
+        }) {
             self.close_tab_at(ix, cx);
         }
-        self.terminal_focus.focus(window, cx);
+        if self.active_tab().is_some() {
+            self.terminal_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
-    pub fn open_local_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.local_tab_seq += 1;
-        self.tabs
-            .push(SessionTabState::spawn_local_powershell(self.local_tab_seq));
-        self.active_tab_ix = self.tabs.len() - 1;
-        self.terminal_focus.focus(window, cx);
+    pub fn open_new_group_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let modal = GroupEditorModal::new_blank(window, cx);
+        let focus = modal.name_input.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+        self.host_modal = None;
+        self.open_host_menu_id = None;
+        self.group_modal = Some(modal);
+        cx.notify();
+    }
+
+    pub fn open_edit_group_modal(
+        &mut self,
+        group_id: &str,
+        confirm_delete: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(grp) = self.config.inventory.find_group(group_id).cloned() {
+            let modal = GroupEditorModal::from_existing(&grp, confirm_delete, window, cx);
+            if !confirm_delete {
+                let focus = modal.name_input.read(cx).focus_handle(cx);
+                focus.focus(window, cx);
+            }
+            self.host_modal = None;
+            self.open_host_menu_id = None;
+            self.group_modal = Some(modal);
+            cx.notify();
+        }
+    }
+
+    pub fn close_group_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.group_modal = None;
+        if self.active_tab().is_some() {
+            self.terminal_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn save_group_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = &mut self.group_modal else {
+            return;
+        };
+
+        let name = modal.name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            modal.validation_error = Some("请填写分组名称".into());
+            cx.notify();
+            return;
+        }
+        let desc = modal.desc_input.read(cx).value().trim().to_string();
+
+        if let Some(gid) = modal.editing_id.clone() {
+            self.config.inventory.rename_group(&gid, name, Some(desc));
+        } else {
+            self.config.inventory.create_group(name, desc);
+        }
+        let _ = self.config.save_default();
+        self.group_modal = None;
+        if self.active_tab().is_some() {
+            self.terminal_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn commit_inline_group_action(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = &mut self.host_modal else {
+            return;
+        };
+        let name = modal.inline_group_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            modal.validation_error = Some("请填写分组名称".into());
+            cx.notify();
+            return;
+        }
+        match modal.inline_group_mode {
+            InlineGroupMode::Creating => {
+                let created = self.config.inventory.create_group(name, "");
+                modal.group_id = created.id;
+                modal.inline_group_mode = InlineGroupMode::None;
+                modal.validation_error = None;
+                let _ = self.config.save_default();
+            }
+            InlineGroupMode::Renaming => {
+                let gid = modal.group_id.clone();
+                self.config.inventory.rename_group(&gid, name, None);
+                modal.inline_group_mode = InlineGroupMode::None;
+                modal.validation_error = None;
+                let _ = self.config.save_default();
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub fn delete_group(
+        &mut self,
+        group_id: &str,
+        delete_hosts: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(removed_host_ids) = self.config.inventory.remove_group(group_id, delete_hosts) {
+            if self.hovered_group_id.as_deref() == Some(group_id) {
+                self.hovered_group_id = None;
+            }
+            for hid in removed_host_ids {
+                if self.hovered_host_id.as_deref() == Some(hid.as_str()) {
+                    self.hovered_host_id = None;
+                }
+                if self.open_host_menu_id.as_deref() == Some(hid.as_str()) {
+                    self.open_host_menu_id = None;
+                }
+                if let Some(ix) = self.tabs.iter().position(|tab| {
+                    matches!(&tab.descriptor.kind, SessionKind::SshRemote { host_id: id } if id == &hid)
+                }) {
+                    self.close_tab_at(ix, cx);
+                }
+            }
+            if let Some(hm) = &mut self.host_modal {
+                if hm.group_id == group_id {
+                    hm.group_id = UNGROUPED_GROUP_ID.to_string();
+                }
+                hm.inline_group_mode = InlineGroupMode::None;
+            }
+            let _ = self.config.save_default();
+        }
+        self.group_modal = None;
+        if self.host_modal.is_none() && self.active_tab().is_some() {
+            self.terminal_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
     pub fn close_tab_at(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if self.tabs.len() <= 1 || ix >= self.tabs.len() {
+        if ix >= self.tabs.len() {
             return;
         }
         self.tabs.remove(ix);
-        if self.active_tab_ix >= self.tabs.len() {
-            self.active_tab_ix = self.tabs.len() - 1;
-        } else if ix < self.active_tab_ix {
-            self.active_tab_ix -= 1;
+        if self.tabs.is_empty() {
+            self.active_tab_ix = None;
+        } else if let Some(cur) = self.active_tab_ix {
+            if cur == ix {
+                self.active_tab_ix = Some(cur.min(self.tabs.len() - 1));
+            } else if ix < cur {
+                self.active_tab_ix = Some(cur - 1);
+            }
         }
+        cx.notify();
+    }
+
+    pub fn show_home_dashboard(&mut self, cx: &mut Context<Self>) {
+        self.active_tab_ix = None;
         cx.notify();
     }
 
@@ -697,7 +856,9 @@ impl SnShellWorkbench {
     }
 
     pub fn navigate_sftp(&mut self, path: String, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get_mut(self.active_tab_ix) {
+        if let Some(ix) = self.active_tab_ix
+            && let Some(tab) = self.tabs.get_mut(ix)
+        {
             tab.sftp_dir = path.clone();
             tab.sftp_entries = VirtualRemoteFs::list_dir(&path);
             cx.notify();
@@ -705,7 +866,9 @@ impl SnShellWorkbench {
     }
 
     pub fn toggle_path_follow(&mut self, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get_mut(self.active_tab_ix) {
+        if let Some(ix) = self.active_tab_ix
+            && let Some(tab) = self.tabs.get_mut(ix)
+        {
             tab.descriptor.follow_terminal_cwd = !tab.descriptor.follow_terminal_cwd;
             cx.notify();
         }
@@ -727,6 +890,7 @@ impl SnShellWorkbench {
         self.sample_tick = self.sample_tick.wrapping_add(1);
         let tick = self.sample_tick;
         let inventory = &self.config.inventory;
+        let mut dirty = false;
 
         for tab in &mut self.tabs {
             if let SessionBackend::DemoSandbox {
@@ -738,10 +902,21 @@ impl SnShellWorkbench {
             {
                 *demo_snapshot =
                     ServerSnapshot::demo_for_host(&host.name, &host.host, &host.os_hint, tick);
+                dirty = true;
             }
         }
-        self.transfer_queue.advance_active();
-        cx.notify();
+        let has_active_xfer = self
+            .transfer_queue
+            .items()
+            .iter()
+            .any(|i| i.status == TransferStatus::Transferring);
+        if has_active_xfer {
+            self.transfer_queue.advance_active();
+            dirty = true;
+        }
+        if dirty {
+            cx.notify();
+        }
     }
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -764,9 +939,10 @@ impl Render for SnShellWorkbench {
         let pal = ArcPalette::for_theme(is_dark);
 
         let show_hosts = self.config.layout.show_host_sidebar;
-        let show_sftp = self.config.layout.show_sftp_panel;
+        let has_active_tab = self.active_tab().is_some();
+        let show_sftp = self.config.layout.show_sftp_panel && has_active_tab;
         let show_metrics = self.config.layout.show_bottom_metrics;
-        let can_close = self.tabs.len() > 1;
+        let is_home_active = !has_active_tab;
         let has_active_xfer = self
             .transfer_queue
             .items()
@@ -779,7 +955,7 @@ impl Render for SnShellWorkbench {
             .iter()
             .enumerate()
             .map(|(ix, tab)| {
-                let selected = ix == self.active_tab_ix;
+                let selected = self.active_tab_ix == Some(ix);
                 let state = tab.current_connection_state();
                 let dot_color = if !state.is_online() && !state.is_connecting() {
                     pal.danger
@@ -795,7 +971,7 @@ impl Render for SnShellWorkbench {
                     .cursor_pointer()
                     .h(px(28.))
                     .pl_2p5()
-                    .pr(if can_close { px(6.) } else { px(10.) })
+                    .pr(px(6.))
                     .rounded(px(7.))
                     .border_1()
                     .border_color(if selected {
@@ -810,7 +986,7 @@ impl Render for SnShellWorkbench {
                         this.hover(move |s| s.bg(pal.pill_hover))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.active_tab_ix = ix;
+                        this.active_tab_ix = Some(ix);
                         this.terminal_focus.focus(window, cx);
                         cx.notify();
                     }))
@@ -836,28 +1012,26 @@ impl Render for SnShellWorkbench {
                             })
                             .child(tab.descriptor.title.clone()),
                     )
-                    .when(can_close, |this| {
-                        this.child(
-                            div()
-                                .id(SharedString::from(format!("arc-tab-close-{ix}")))
-                                .w(px(18.))
-                                .h(px(18.))
-                                .rounded(px(4.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(move |s| s.bg(pal.pill_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.close_tab_at(ix, cx);
-                                }))
-                                .child(
-                                    Icon::new(IconName::Close)
-                                        .size(px(11.))
-                                        .text_color(pal.ink_secondary),
-                                ),
-                        )
-                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("arc-tab-close-{ix}")))
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |s| s.bg(pal.pill_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_tab_at(ix, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::Close)
+                                    .size(px(11.))
+                                    .text_color(pal.ink_secondary),
+                            ),
+                    )
                     .into_any_element()
             })
             .collect();
@@ -889,22 +1063,44 @@ impl Render for SnShellWorkbench {
                                 })),
                         )
                         .child(
-                            div()
-                                .px_1p5()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(pal.ink_primary)
-                                .child("snshell"),
+                            h_flex()
+                                .id("arc-brand-home")
+                                .cursor_pointer()
+                                .h(px(28.))
+                                .px_2()
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(if is_home_active {
+                                    pal.pill_active_border
+                                } else {
+                                    gpui_kit::transparent_white()
+                                })
+                                .items_center()
+                                .gap_1p5()
+                                .when(is_home_active, |d| d.bg(pal.pill_active))
+                                .when(!is_home_active, |d| {
+                                    d.hover(move |s| s.bg(pal.pill_hover))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_home_dashboard(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.ink_primary)
+                                        .child("snshell"),
+                                ),
                         )
                         .child(h_flex().items_center().gap_1().children(pill_tabs))
                         .child(
                             Button::new("arc-btn-new-tab")
                                 .xsmall()
                                 .ghost()
-                                .tooltip("新建本地 PowerShell 终端 (Ctrl+T)")
+                                .tooltip("新建 SSH 主机连接 (Ctrl+T)")
                                 .icon(IconName::Plus)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_local_terminal(window, cx);
+                                    this.open_new_host_modal(window, cx);
                                 })),
                         ),
                 )
@@ -912,38 +1108,40 @@ impl Render for SnShellWorkbench {
                     h_flex()
                         .items_center()
                         .gap_1()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .child(
-                                    Button::new("arc-btn-sftp-drawer")
-                                        .xsmall()
-                                        .ghost()
-                                        .selected(show_sftp)
-                                        .tooltip("SFTP 远程文件抽屉 (Ctrl+E)")
-                                        .icon(if show_sftp {
-                                            IconName::FolderOpen
-                                        } else {
-                                            IconName::Folder
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.config.layout.show_sftp_panel =
-                                                !this.config.layout.show_sftp_panel;
-                                            cx.notify();
-                                        })),
-                                )
-                                .when(has_active_xfer, |this| {
-                                    this.child(
-                                        div()
-                                            .ml(px(-5.))
-                                            .mt(px(-8.))
-                                            .w(px(5.5))
-                                            .h(px(5.5))
-                                            .rounded(px(99.))
-                                            .bg(pal.accent),
+                        .when(has_active_tab, |row| {
+                            row.child(
+                                h_flex()
+                                    .items_center()
+                                    .child(
+                                        Button::new("arc-btn-sftp-drawer")
+                                            .xsmall()
+                                            .ghost()
+                                            .selected(show_sftp)
+                                            .tooltip("SFTP 远程文件抽屉 (Ctrl+E)")
+                                            .icon(if show_sftp {
+                                                IconName::FolderOpen
+                                            } else {
+                                                IconName::Folder
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.config.layout.show_sftp_panel =
+                                                    !this.config.layout.show_sftp_panel;
+                                                cx.notify();
+                                            })),
                                     )
-                                }),
-                        )
+                                    .when(has_active_xfer, |this| {
+                                        this.child(
+                                            div()
+                                                .ml(px(-5.))
+                                                .mt(px(-8.))
+                                                .w(px(5.5))
+                                                .h(px(5.5))
+                                                .rounded(px(99.))
+                                                .bg(pal.accent),
+                                        )
+                                    }),
+                            )
+                        })
                         .child(
                             Button::new("arc-btn-theme")
                                 .xsmall()
@@ -961,7 +1159,11 @@ impl Render for SnShellWorkbench {
                 ),
         );
 
-        let terminal_pane = render_terminal_pane(self, pal, window, cx);
+        let main_pane = if has_active_tab {
+            render_terminal_pane(self, pal, window, cx)
+        } else {
+            render_home_dashboard(self, pal, cx)
+        };
         let floating_canvas = h_flex()
             .flex_1()
             .min_w_0()
@@ -971,7 +1173,7 @@ impl Render for SnShellWorkbench {
             .border_color(pal.canvas_ring)
             .bg(pal.canvas_bg)
             .overflow_hidden()
-            .child(terminal_pane)
+            .child(main_pane)
             .when(show_sftp, |this| {
                 this.child(render_sftp_drawer(self, pal, cx))
             });
@@ -990,6 +1192,10 @@ impl Render for SnShellWorkbench {
             .host_modal
             .as_ref()
             .map(|modal| render_host_editor_modal(self, modal, pal, cx));
+        let group_modal_overlay = self
+            .group_modal
+            .as_ref()
+            .map(|modal| render_group_editor_modal(self, modal, pal, cx));
 
         v_flex()
             .id("snshell-arc-root")
@@ -1003,12 +1209,13 @@ impl Render for SnShellWorkbench {
                 this.config.layout.show_sftp_panel = !this.config.layout.show_sftp_panel;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &NewLocalTab, window, cx| {
-                this.open_local_terminal(window, cx);
+            .on_action(cx.listener(|this, _: &NewHostConnection, window, cx| {
+                this.open_new_host_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseActiveTab, _, cx| {
-                let ix = this.active_tab_ix;
-                this.close_tab_at(ix, cx);
+                if let Some(ix) = this.active_tab_ix {
+                    this.close_tab_at(ix, cx);
+                }
             }))
             .size_full()
             .bg(pal.shell_bg)
@@ -1020,5 +1227,6 @@ impl Render for SnShellWorkbench {
                 this.child(render_micro_status_bar(self, pal))
             })
             .when_some(modal_overlay, |this, overlay| this.child(overlay))
+            .when_some(group_modal_overlay, |this, overlay| this.child(overlay))
     }
 }

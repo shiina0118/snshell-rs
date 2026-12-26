@@ -1,37 +1,41 @@
 use gpui_kit::{Hsla, hsla};
 
-/// High-contrast WCAG AA/AAA Arc Floating Canvas color palette.
-/// Engineered specifically for sharp CJK (`Microsoft YaHei UI`) & monospace (`Consolas`) legibility.
+/// Pure neutral monochrome (zero blue cast) Arc Floating Canvas palette.
+/// Matches shadcn neutral / Vercel / Linear matte-black aesthetics with WCAG AA/AAA legibility.
 #[derive(Debug, Clone, Copy)]
 pub struct ArcPalette {
     pub is_dark: bool,
-    /// Outer ambient frame & sidebar surface (`#181D27` dark / `#ECF0F6` light).
+    /// Outer ambient frame & sidebar surface (`#121212` dark / `#F4F4F4` light).
     pub shell_bg: Hsla,
-    /// Floating rounded terminal canvas (`#0C0F16` dark / `#FFFFFF` light).
+    /// Floating rounded terminal canvas (`#090909` pure obsidian dark / `#FFFFFF` light).
     pub canvas_bg: Hsla,
-    /// Clearly visible rounded canvas frame ring (`#384459` dark / `#C0CAD8` light).
+    /// Subtle neutral border around floating canvas & modals (`#2E2E2E` dark / `#D4D4D4` light).
     pub canvas_ring: Hsla,
-    /// Crisp internal hairline (`#283244` dark / `#D6DEE8` light).
+    /// Internal hairline divider (`#222222` dark / `#E5E5E5` light).
     pub subtle_line: Hsla,
-    /// Slide-out SFTP drawer & modal card surface (`#141923` dark / `#F8FAFC` light).
+    /// Slide-out SFTP drawer & modal card surface (`#161616` dark / `#FAFAFA` light).
     pub drawer_bg: Hsla,
-    /// Distinct hover pill surface.
+    /// Neutral hover pill surface (`#202020` dark / `#EBEBEB` light).
     pub pill_hover: Hsla,
-    /// High-visibility selected tab & active host pill (`#263854` dark / `#FFFFFF` light).
+    /// Selected tab & active host surface (`#262626` dark / `#FFFFFF` light).
     pub pill_active: Hsla,
-    /// Active pill border accent so selected state is unmistakable.
+    /// Active pill border accent (`#4A4A4A` dark / `#A3A3A3` light).
     pub pill_active_border: Hsla,
-    /// Search input & form field background.
+    /// Search input & address field background (`#1B1B1B` dark / `#FFFFFF` light).
     pub field_bg: Hsla,
-    /// Primary text (`#F6F8FC` dark / `#0F172A` light — >15.5:1 contrast).
+    /// Primary text (`#F5F5F5` dark / `#0A0A0A` light).
     pub ink_primary: Hsla,
-    /// Group headers, host names, inactive tabs (`#DCE3F0` dark / `#263245` light — >11:1 contrast).
+    /// Group headers, host names, inactive tabs (`#D4D4D4` dark / `#333333` light).
     pub ink_secondary: Hsla,
-    /// Auxiliary IPs, status metrics (`#A4B1C6` dark / `#526075` light — >6.5:1 WCAG AA/AAA contrast).
+    /// Auxiliary IPs, counts, status metadata (`#8C8C8C` dark / `#737373` light).
     pub ink_muted: Hsla,
+    /// Monochrome high-contrast highlight (`#E5E5E5` dark / `#171717` light).
     pub accent: Hsla,
+    /// Semantic connected / RX / completed green.
     pub emerald: Hsla,
+    /// Semantic connecting / warning amber.
     pub amber: Hsla,
+    /// Semantic error / delete red.
     pub danger: Hsla,
 }
 
@@ -40,42 +44,42 @@ impl ArcPalette {
         if is_dark {
             Self {
                 is_dark: true,
-                shell_bg: hsla(0.61, 0.22, 0.125, 1.0),
-                canvas_bg: hsla(0.61, 0.28, 0.065, 1.0),
-                canvas_ring: hsla(0.60, 0.22, 0.30, 1.0),
-                subtle_line: hsla(0.60, 0.20, 0.22, 1.0),
-                drawer_bg: hsla(0.61, 0.24, 0.10, 1.0),
-                pill_hover: hsla(0.60, 0.20, 0.20, 1.0),
-                pill_active: hsla(0.59, 0.38, 0.25, 1.0),
-                pill_active_border: hsla(0.58, 0.82, 0.56, 0.65),
-                field_bg: hsla(0.61, 0.22, 0.175, 1.0),
-                ink_primary: hsla(0.60, 0.35, 0.97, 1.0),
-                ink_secondary: hsla(0.60, 0.28, 0.89, 1.0),
-                ink_muted: hsla(0.60, 0.20, 0.72, 1.0),
-                accent: hsla(0.58, 0.94, 0.68, 1.0),
-                emerald: hsla(0.42, 0.80, 0.56, 1.0),
-                amber: hsla(0.11, 0.95, 0.64, 1.0),
-                danger: hsla(0.99, 0.86, 0.66, 1.0),
+                shell_bg: hsla(0.0, 0.0, 0.071, 1.0),       // #121212
+                canvas_bg: hsla(0.0, 0.0, 0.035, 1.0),      // #090909
+                canvas_ring: hsla(0.0, 0.0, 0.18, 1.0),     // #2E2E2E
+                subtle_line: hsla(0.0, 0.0, 0.135, 1.0),    // #222222
+                drawer_bg: hsla(0.0, 0.0, 0.086, 1.0),      // #161616
+                pill_hover: hsla(0.0, 0.0, 0.125, 1.0),     // #202020
+                pill_active: hsla(0.0, 0.0, 0.155, 1.0),    // #272727
+                pill_active_border: hsla(0.0, 0.0, 0.29, 1.0), // #4A4A4A
+                field_bg: hsla(0.0, 0.0, 0.105, 1.0),       // #1B1B1B
+                ink_primary: hsla(0.0, 0.0, 0.96, 1.0),     // #F5F5F5
+                ink_secondary: hsla(0.0, 0.0, 0.83, 1.0),   // #D4D4D4
+                ink_muted: hsla(0.0, 0.0, 0.56, 1.0),       // #8F8F8F
+                accent: hsla(0.0, 0.0, 0.90, 1.0),          // #E5E5E5
+                emerald: hsla(0.42, 0.65, 0.52, 1.0),
+                amber: hsla(0.11, 0.90, 0.58, 1.0),
+                danger: hsla(0.0, 0.82, 0.64, 1.0),
             }
         } else {
             Self {
                 is_dark: false,
-                shell_bg: hsla(0.60, 0.22, 0.935, 1.0),
-                canvas_bg: hsla(0.0, 0.0, 1.0, 1.0),
-                canvas_ring: hsla(0.60, 0.18, 0.76, 1.0),
-                subtle_line: hsla(0.60, 0.18, 0.85, 1.0),
-                drawer_bg: hsla(0.60, 0.25, 0.975, 1.0),
-                pill_hover: hsla(0.60, 0.20, 0.88, 1.0),
-                pill_active: hsla(0.0, 0.0, 1.0, 1.0),
-                pill_active_border: hsla(0.59, 0.75, 0.52, 0.55),
-                field_bg: hsla(0.0, 0.0, 1.0, 0.96),
-                ink_primary: hsla(0.61, 0.42, 0.10, 1.0),
-                ink_secondary: hsla(0.61, 0.26, 0.22, 1.0),
-                ink_muted: hsla(0.60, 0.16, 0.40, 1.0),
-                accent: hsla(0.59, 0.86, 0.46, 1.0),
-                emerald: hsla(0.43, 0.78, 0.35, 1.0),
-                amber: hsla(0.09, 0.88, 0.44, 1.0),
-                danger: hsla(0.99, 0.80, 0.48, 1.0),
+                shell_bg: hsla(0.0, 0.0, 0.955, 1.0),       // #F4F4F4
+                canvas_bg: hsla(0.0, 0.0, 1.0, 1.0),        // #FFFFFF
+                canvas_ring: hsla(0.0, 0.0, 0.83, 1.0),     // #D4D4D4
+                subtle_line: hsla(0.0, 0.0, 0.90, 1.0),     // #E5E5E5
+                drawer_bg: hsla(0.0, 0.0, 0.98, 1.0),       // #FAFAFA
+                pill_hover: hsla(0.0, 0.0, 0.915, 1.0),     // #EAEAEA
+                pill_active: hsla(0.0, 0.0, 1.0, 1.0),      // #FFFFFF
+                pill_active_border: hsla(0.0, 0.0, 0.68, 1.0), // #ADADAD
+                field_bg: hsla(0.0, 0.0, 1.0, 1.0),         // #FFFFFF
+                ink_primary: hsla(0.0, 0.0, 0.06, 1.0),     // #0F0F0F
+                ink_secondary: hsla(0.0, 0.0, 0.22, 1.0),   // #383838
+                ink_muted: hsla(0.0, 0.0, 0.45, 1.0),       // #737373
+                accent: hsla(0.0, 0.0, 0.12, 1.0),          // #1F1F1F
+                emerald: hsla(0.42, 0.68, 0.36, 1.0),
+                amber: hsla(0.09, 0.85, 0.44, 1.0),
+                danger: hsla(0.0, 0.76, 0.48, 1.0),
             }
         }
     }

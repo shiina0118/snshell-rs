@@ -1,18 +1,323 @@
+use std::collections::HashSet;
+
 use gpui_kit::component::{
     Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
+    popover::Popover,
     scroll::ScrollableElement as _,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use snshell_core::SessionKind;
+use snshell_core::{HostProfile, SessionKind};
 
 use crate::{palette::ArcPalette, workbench::SnShellWorkbench};
 
-/// Renders the high-contrast Arc sidebar with crisp CJK legibility (`13px~13.5px`) and `+ 新建主机`.
+fn build_host_menu_popover(
+    host_id: &str,
+    is_connected: bool,
+    is_demo: bool,
+    is_menu_open: bool,
+    workbench_entity: &WeakEntity<SnShellWorkbench>,
+    pal: ArcPalette,
+) -> Popover {
+    let menu_host_id = host_id.to_string();
+    let menu_open_host_id = host_id.to_string();
+    let entity_for_open = workbench_entity.clone();
+    let entity_for_content = workbench_entity.clone();
+
+    Popover::new(SharedString::from(format!("host-menu-pop-{host_id}")))
+        .appearance(false)
+        .overlay_closable(true)
+        .anchor(Anchor::TopRight)
+        .offset(px(4.))
+        .open(is_menu_open)
+        .on_open_change(move |open, _, cx| {
+            let _ = entity_for_open.update(cx, |this, cx| {
+                if *open {
+                    this.open_host_menu_id = Some(menu_open_host_id.clone());
+                } else if this.open_host_menu_id.as_deref() == Some(menu_open_host_id.as_str()) {
+                    this.open_host_menu_id = None;
+                }
+                cx.notify();
+            });
+        })
+        .trigger(
+            Button::new(SharedString::from(format!("host-menu-btn-{host_id}")))
+                .xsmall()
+                .ghost()
+                .tooltip("更多操作")
+                .icon(IconName::EllipsisVertical),
+        )
+        .content(move |_state, _window, pop_cx| {
+            let hid_settings = menu_host_id.clone();
+            let hid_connect = menu_host_id.clone();
+            let hid_copy = menu_host_id.clone();
+            let hid_delete = menu_host_id.clone();
+
+            let ent_settings = entity_for_content.clone();
+            let ent_connect = entity_for_content.clone();
+            let ent_copy = entity_for_content.clone();
+            let ent_delete = entity_for_content.clone();
+
+            let pop_handle_1 = pop_cx.entity().downgrade();
+            let pop_handle_2 = pop_cx.entity().downgrade();
+            let pop_handle_3 = pop_cx.entity().downgrade();
+            let pop_handle_4 = pop_cx.entity().downgrade();
+
+            let menu_item =
+                |id: String, icon: IconName, label: &'static str, text_color: Hsla, icon_color: Hsla| {
+                    h_flex()
+                        .id(SharedString::from(id))
+                        .cursor_pointer()
+                        .h(px(30.))
+                        .px_2p5()
+                        .rounded(px(6.))
+                        .items_center()
+                        .gap_2()
+                        .hover(move |s| s.bg(pal.pill_hover))
+                        .child(Icon::new(icon).size(px(13.5)).text_color(icon_color))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(text_color)
+                                .child(label),
+                        )
+                };
+
+            v_flex()
+                .id(SharedString::from(format!("host-menu-card-{hid_settings}")))
+                .occlude()
+                .w(px(148.))
+                .p_1()
+                .gap_0p5()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(pal.canvas_ring)
+                .bg(pal.drawer_bg)
+                .shadow_lg()
+                .on_any_mouse_down(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                // 1st menu item: 设置
+                .child(
+                    menu_item(
+                        format!("hm-settings-{hid_settings}"),
+                        IconName::Settings,
+                        "设置",
+                        pal.ink_primary,
+                        pal.ink_secondary,
+                    )
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ = pop_handle_1.update(cx, |s, cx| s.dismiss(window, cx));
+                        let _ = ent_settings.update(cx, |this, cx| {
+                            this.open_host_menu_id = None;
+                            this.open_edit_host_modal(&hid_settings, window, cx);
+                        });
+                    }),
+                )
+                // 2nd menu item: 连接 / 重新连接
+                .child(
+                    menu_item(
+                        format!("hm-connect-{hid_connect}"),
+                        if is_connected && !is_demo {
+                            IconName::RefreshCw
+                        } else {
+                            IconName::SquareTerminal
+                        },
+                        if is_connected && !is_demo {
+                            "重新连接"
+                        } else {
+                            "打开终端"
+                        },
+                        pal.ink_primary,
+                        pal.ink_secondary,
+                    )
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ = pop_handle_2.update(cx, |s, cx| s.dismiss(window, cx));
+                        let _ = ent_connect.update(cx, |this, cx| {
+                            this.open_host_menu_id = None;
+                            if is_connected && !is_demo {
+                                this.reconnect_ssh_tab(&hid_connect, window, cx);
+                            } else {
+                                this.open_or_focus_host(&hid_connect, window, cx);
+                            }
+                        });
+                    }),
+                )
+                // 3rd menu item: 复制 SSH 命令
+                .child(
+                    menu_item(
+                        format!("hm-copy-{hid_copy}"),
+                        IconName::Copy,
+                        "复制 SSH 命令",
+                        pal.ink_primary,
+                        pal.ink_secondary,
+                    )
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ = pop_handle_3.update(cx, |s, cx| s.dismiss(window, cx));
+                        let _ = ent_copy.update(cx, |this, cx| {
+                            this.open_host_menu_id = None;
+                            this.copy_host_ssh_command(&hid_copy, cx);
+                            cx.notify();
+                        });
+                    }),
+                )
+                // Divider
+                .child(div().h(px(1.)).my_1().mx_1().bg(pal.subtle_line))
+                // 4th menu item: 删除主机
+                .child(
+                    menu_item(
+                        format!("hm-delete-{hid_delete}"),
+                        IconName::Close,
+                        "删除主机",
+                        pal.danger,
+                        pal.danger,
+                    )
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ = pop_handle_4.update(cx, |s, cx| s.dismiss(window, cx));
+                        let _ = ent_delete.update(cx, |this, cx| {
+                            this.open_host_menu_id = None;
+                            this.delete_host(&hid_delete, window, cx);
+                        });
+                    }),
+                )
+        })
+}
+
+fn render_host_row(
+    workbench: &SnShellWorkbench,
+    host: &HostProfile,
+    active_host_id: Option<&str>,
+    open_host_ids: &HashSet<&str>,
+    workbench_entity: &WeakEntity<SnShellWorkbench>,
+    pal: ArcPalette,
+    cx: &mut Context<SnShellWorkbench>,
+) -> AnyElement {
+    let is_active = active_host_id == Some(host.id.as_str());
+    let is_connected = open_host_ids.contains(host.id.as_str());
+    let is_menu_open = workbench.open_host_menu_id.as_deref() == Some(host.id.as_str());
+    let is_host_hovered = workbench.hovered_host_id.as_deref() == Some(host.id.as_str());
+    let show_host_menu_btn = is_host_hovered || is_menu_open;
+
+    let host_id = host.id.clone();
+    let hover_host_id = host.id.clone();
+
+    let dot_color = if is_active || is_connected {
+        pal.emerald
+    } else if host.is_demo {
+        pal.ink_muted.opacity(0.6)
+    } else {
+        pal.ink_primary
+    };
+
+    h_flex()
+        .id(SharedString::from(format!("arc-host-{}", host.id)))
+        .h(px(34.))
+        .pl_2p5()
+        .pr_1p5()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(if is_active {
+            pal.pill_active_border
+        } else {
+            gpui_kit::transparent_white()
+        })
+        .items_center()
+        .gap_1()
+        .when(is_active, |this| this.bg(pal.pill_active))
+        .when(!is_active && is_menu_open, |this| this.bg(pal.pill_hover))
+        .when(!is_active && !is_menu_open, |this| {
+            this.hover(move |s| s.bg(pal.pill_hover))
+        })
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered {
+                if this.hovered_host_id.as_deref() != Some(hover_host_id.as_str()) {
+                    this.hovered_host_id = Some(hover_host_id.clone());
+                    cx.notify();
+                }
+            } else if this.hovered_host_id.as_deref() == Some(hover_host_id.as_str()) {
+                this.hovered_host_id = None;
+                cx.notify();
+            }
+        }))
+        // Clickable main host body (sibling of the ⋮ popover trigger)
+        .child(
+            h_flex()
+                .id(SharedString::from(format!("arc-host-body-{}", host.id)))
+                .cursor_pointer()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .justify_between()
+                .items_center()
+                .gap_1p5()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_or_focus_host(&host_id, window, cx);
+                }))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .rounded(px(99.))
+                                .bg(dot_color),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(if is_active {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_active {
+                                    pal.ink_primary
+                                } else {
+                                    pal.ink_secondary
+                                })
+                                .truncate()
+                                .child(host.name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family("Consolas")
+                        .text_size(px(11.5))
+                        .text_color(pal.ink_muted)
+                        .child(host.host.clone()),
+                ),
+        )
+        // Lazily build the `⋮` popup menu ONLY when hovered or open (zero allocation overhead on idle rows)
+        .when(show_host_menu_btn, |this| {
+            let popover = build_host_menu_popover(
+                &host.id,
+                is_connected,
+                host.is_demo,
+                is_menu_open,
+                workbench_entity,
+                pal,
+            );
+            this.child(div().flex_none().child(popover))
+        })
+        .into_any_element()
+}
+
+/// Renders the monochrome Arc sidebar with custom groups on top, level-1 ungrouped hosts at bottom
+/// (no folder title), hover-revealed group actions, and hover-revealed vertical-dots (`⋮`) popup menu.
 pub fn render_host_panel(
     workbench: &SnShellWorkbench,
     pal: ArcPalette,
@@ -21,32 +326,41 @@ pub fn render_host_panel(
     let active_host_id = workbench
         .active_tab()
         .and_then(|tab| match &tab.descriptor.kind {
-            SessionKind::SshRemote { host_id } => Some(host_id.clone()),
+            SessionKind::SshRemote { host_id } => Some(host_id.as_str()),
             SessionKind::LocalShell { .. } => None,
         });
 
-    let open_host_ids: Vec<String> = workbench
+    let open_host_ids: HashSet<&str> = workbench
         .tabs
         .iter()
         .filter_map(|t| match &t.descriptor.kind {
-            SessionKind::SshRemote { host_id } => Some(host_id.clone()),
+            SessionKind::SshRemote { host_id } => Some(host_id.as_str()),
             SessionKind::LocalShell { .. } => None,
         })
         .collect();
 
-    let query = workbench.host_filter_query.clone();
+    let query = workbench.host_filter_query.as_str();
+    let workbench_entity = cx.entity().downgrade();
     let mut sections: Vec<AnyElement> = Vec::new();
 
+    // 1. Custom groups & their indented child hosts
     for group in &workbench.config.inventory.groups {
-        let matched_hosts = workbench
-            .config
-            .inventory
-            .hosts_in_group(&group.id, &query);
+        let matched_hosts = workbench.config.inventory.hosts_in_group(&group.id, query);
         if !query.is_empty() && matched_hosts.is_empty() {
             continue;
         }
 
         let group_id = group.id.clone();
+        let hover_group_id = group.id.clone();
+        let edit_group_id = group.id.clone();
+        let delete_group_id = group.id.clone();
+        let is_group_hovered = workbench.hovered_group_id.as_deref() == Some(group.id.as_str());
+        let total_hosts_in_group = if query.is_empty() {
+            matched_hosts.len()
+        } else {
+            workbench.config.inventory.hosts_in_group(&group.id, "").len()
+        };
+
         let expanded = group.expanded || !query.is_empty();
         let chevron = if expanded {
             IconName::ChevronDown
@@ -55,109 +369,24 @@ pub fn render_host_panel(
         };
         let count = matched_hosts.len();
 
-        let mut rows: Vec<AnyElement> = Vec::new();
-        if expanded {
-            for host in matched_hosts {
-                let is_active = active_host_id.as_deref() == Some(host.id.as_str());
-                let is_connected = open_host_ids.iter().any(|id| id == &host.id);
-                let host_id = host.id.clone();
-                let edit_host_id = host.id.clone();
-
-                let dot_color = if is_active || is_connected {
-                    pal.emerald
-                } else if host.is_demo {
-                    pal.ink_muted.opacity(0.65)
-                } else {
-                    pal.accent
-                };
-
-                let row = h_flex()
-                    .id(SharedString::from(format!("arc-host-{}", host.id)))
-                    .cursor_pointer()
-                    .h(px(36.))
-                    .px_2p5()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if is_active {
-                        pal.pill_active_border
-                    } else {
-                        gpui_kit::transparent_white()
-                    })
-                    .justify_between()
-                    .items_center()
-                    .gap_1p5()
-                    .when(is_active, |this| this.bg(pal.pill_active))
-                    .when(!is_active, |this| {
-                        this.hover(move |s| s.bg(pal.pill_hover))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_or_focus_host(&host_id, cx);
-                    }))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(7.))
-                                    .h(px(7.))
-                                    .rounded(px(99.))
-                                    .bg(dot_color),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .font_weight(if is_active {
-                                                FontWeight::BOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if is_active {
-                                                pal.ink_primary
-                                            } else {
-                                                pal.ink_secondary
-                                            })
-                                            .truncate()
-                                            .child(host.name.clone()),
-                                    ),
-                            ),
+        let rows: Vec<AnyElement> = if expanded {
+            matched_hosts
+                .into_iter()
+                .map(|host| {
+                    render_host_row(
+                        workbench,
+                        host,
+                        active_host_id,
+                        &open_host_ids,
+                        &workbench_entity,
+                        pal,
+                        cx,
                     )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_family("Consolas")
-                                    .text_size(px(11.5))
-                                    .text_color(pal.ink_muted)
-                                    .child(host.host.clone()),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("edit-host-{}", host.id)))
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip("编辑凭据 / 连接设置")
-                                    .icon(IconName::Settings)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_edit_host_modal(&edit_host_id, window, cx);
-                                    })),
-                            ),
-                    )
-                    .into_any_element();
-
-                rows.push(row);
-            }
-        }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let section = v_flex()
             .gap_1()
@@ -166,46 +395,146 @@ pub fn render_host_panel(
                     .id(SharedString::from(format!("arc-grp-{}", group.id)))
                     .cursor_pointer()
                     .h(px(30.))
-                    .px_2()
+                    .pl_2()
+                    .pr_1()
                     .rounded(px(7.))
                     .justify_between()
                     .items_center()
                     .hover(move |s| s.bg(pal.pill_hover))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            if this.hovered_group_id.as_deref() != Some(hover_group_id.as_str()) {
+                                this.hovered_group_id = Some(hover_group_id.clone());
+                                cx.notify();
+                            }
+                        } else if this.hovered_group_id.as_deref() == Some(hover_group_id.as_str())
+                        {
+                            this.hovered_group_id = None;
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_group(&group_id, cx);
                     }))
                     .child(
                         h_flex()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 Icon::new(chevron)
                                     .size(px(13.))
-                                    .text_color(pal.ink_secondary),
+                                    .text_color(pal.ink_muted),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.ink_secondary)
+                                    .truncate()
                                     .child(group.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(pal.ink_muted)
+                                    .child(format!("{count}")),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(pal.ink_muted)
-                            .child(format!("{count}")),
-                    ),
+                    // Hover-revealed Group Rename & Delete buttons
+                    .when(is_group_hovered, |this| {
+                        this.child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "edit-grp-{}",
+                                        group.id
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip("重命名 / 管理分组")
+                                    .icon(IconName::Settings2)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_edit_group_modal(
+                                            &edit_group_id,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "del-grp-{}",
+                                        group.id
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip("删除分组")
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if total_hosts_in_group == 0 {
+                                            this.delete_group(&delete_group_id, false, window, cx);
+                                        } else {
+                                            this.open_edit_group_modal(
+                                                &delete_group_id,
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                                ),
+                        )
+                    }),
             )
-            .when(expanded, |this| this.child(v_flex().gap_0p5().children(rows)))
+            .when(expanded, |this| {
+                if rows.is_empty() {
+                    this.child(
+                        div()
+                            .pl_6()
+                            .py_1()
+                            .text_size(px(12.))
+                            .text_color(pal.ink_muted.opacity(0.7))
+                            .child("暂无主机"),
+                    )
+                } else {
+                    this.child(v_flex().pl_2().gap_0p5().children(rows))
+                }
+            })
             .into_any_element();
 
         sections.push(section);
     }
 
+    // 2. Top-level ungrouped hosts (level 1, rendered at the bottom outside any group header)
+    let ungrouped_hosts = workbench.config.inventory.ungrouped_hosts(query);
+    if !ungrouped_hosts.is_empty() {
+        let bottom_rows: Vec<AnyElement> = ungrouped_hosts
+            .into_iter()
+            .map(|host| {
+                render_host_row(
+                    workbench,
+                    host,
+                    active_host_id,
+                    &open_host_ids,
+                    &workbench_entity,
+                    pal,
+                    cx,
+                )
+            })
+            .collect();
+        sections.push(v_flex().gap_0p5().children(bottom_rows).into_any_element());
+    }
+
     v_flex()
-        .w(px(252.))
+        .w(px(264.))
         .flex_none()
         .h_full()
         .pl_3()
@@ -213,17 +542,17 @@ pub fn render_host_panel(
         .pt_1p5()
         .pb_1()
         .gap_2p5()
-        // Search + "+ 新建主机" action row
+        // Search + "新建分组" + "+ 新建主机" action row
         .child(
             h_flex()
-                .gap_1p5()
+                .gap_1()
                 .items_center()
                 .child(
                     div()
                         .flex_1()
                         .px_2()
                         .py_0p5()
-                        .rounded(px(8.))
+                        .rounded(px(7.))
                         .border_1()
                         .border_color(pal.subtle_line)
                         .bg(pal.field_bg)
@@ -234,11 +563,21 @@ pub fn render_host_panel(
                                 .cleanable(true)
                                 .prefix(
                                     Icon::new(IconName::Search)
-                                        .size(px(13.5))
+                                        .size(px(13.))
                                         .text_color(pal.ink_muted),
                                 )
                                 .aria_label("搜索主机或 IP"),
                         ),
+                )
+                .child(
+                    Button::new("btn-open-new-group-modal")
+                        .small()
+                        .secondary()
+                        .tooltip("新建分组")
+                        .icon(IconName::Folder)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_new_group_modal(window, cx);
+                        })),
                 )
                 .child(
                     Button::new("btn-open-new-ssh-modal")
@@ -251,13 +590,13 @@ pub fn render_host_panel(
                         })),
                 ),
         )
-        // High-contrast scrollable host list
+        // Monochrome scrollable host & group list
         .child(
             v_flex()
                 .id("arc-host-scroll")
                 .flex_1()
                 .min_h_0()
-                .gap_2p5()
+                .gap_2()
                 .overflow_y_scrollbar()
                 .children(sections),
         )

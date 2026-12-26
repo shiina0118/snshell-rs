@@ -1,5 +1,5 @@
 use gpui_kit::component::{
-    Icon, IconName, Selectable as _, Sizable as _,
+    Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputContentType, InputState},
@@ -7,14 +7,25 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use snshell_core::{AuthMethod, HostProfile};
+use snshell_core::{AuthMethod, HostProfile, UNGROUPED_GROUP_ID};
 
 use crate::{palette::ArcPalette, workbench::SnShellWorkbench};
 
-/// State backing the high-contrast New / Edit SSH Host modal card.
+/// Inline group management mode inside the Host Editor Modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineGroupMode {
+    None,
+    Creating,
+    Renaming,
+    ConfirmDelete,
+}
+
+/// State backing the monochrome New / Edit SSH Host modal card (with inline group CRUD).
 pub struct HostEditorModal {
     pub editing_id: Option<String>,
     pub group_id: String,
+    pub inline_group_mode: InlineGroupMode,
+    pub inline_group_input: Entity<InputState>,
     pub use_private_key: bool,
     pub name_input: Entity<InputState>,
     pub host_input: Entity<InputState>,
@@ -27,6 +38,8 @@ pub struct HostEditorModal {
 
 impl HostEditorModal {
     pub fn new_blank(default_group_id: String, window: &mut Window, cx: &mut App) -> Self {
+        let inline_group_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入分组名称..."));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如: hk-prod-01"));
         let host_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如: 192.168.1.100 或 example.com"));
@@ -51,6 +64,8 @@ impl HostEditorModal {
         Self {
             editing_id: None,
             group_id: default_group_id,
+            inline_group_mode: InlineGroupMode::None,
+            inline_group_input,
             use_private_key: false,
             name_input,
             host_input,
@@ -62,12 +77,37 @@ impl HostEditorModal {
         }
     }
 
+    pub fn new_prefilled(
+        default_group_id: String,
+        username: &str,
+        host: &str,
+        port: u16,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let modal = Self::new_blank(default_group_id, window, cx);
+        modal
+            .host_input
+            .update(cx, |s, cx| s.set_value(host, window, cx));
+        modal
+            .port_input
+            .update(cx, |s, cx| s.set_value(port.to_string(), window, cx));
+        modal
+            .user_input
+            .update(cx, |s, cx| s.set_value(username, window, cx));
+        modal
+    }
+
     pub fn from_existing(profile: &HostProfile, window: &mut Window, cx: &mut App) -> Self {
         let mut modal = Self::new_blank(profile.group_id.clone(), window, cx);
         modal.editing_id = Some(profile.id.clone());
 
-        modal.name_input.update(cx, |s, cx| s.set_value(&profile.name, window, cx));
-        modal.host_input.update(cx, |s, cx| s.set_value(&profile.host, window, cx));
+        modal
+            .name_input
+            .update(cx, |s, cx| s.set_value(&profile.name, window, cx));
+        modal
+            .host_input
+            .update(cx, |s, cx| s.set_value(&profile.host, window, cx));
         modal
             .port_input
             .update(cx, |s, cx| s.set_value(profile.port.to_string(), window, cx));
@@ -108,29 +148,90 @@ pub fn render_host_editor_modal(
     let is_editing = modal.editing_id.is_some();
     let editing_id_for_del = modal.editing_id.clone();
     let use_key = modal.use_private_key;
-
-    let group_pills: Vec<AnyElement> = workbench
+    let inline_mode = modal.inline_group_mode;
+    let selected_group_id = modal.group_id.clone();
+    let is_custom_group_selected = !selected_group_id.is_empty()
+        && workbench
+            .config
+            .inventory
+            .find_group(&selected_group_id)
+            .is_some();
+    let selected_group_name = workbench
         .config
         .inventory
-        .groups
-        .iter()
-        .map(|grp| {
-            let selected = grp.id == modal.group_id;
-            let gid = grp.id.clone();
-            Button::new(SharedString::from(format!("modal-grp-{}", grp.id)))
-                .xsmall()
-                .outline()
-                .selected(selected)
-                .label(grp.name.clone())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(m) = &mut this.host_modal {
-                        m.group_id = gid.clone();
-                        cx.notify();
-                    }
-                }))
-                .into_any_element()
-        })
-        .collect();
+        .find_group(&selected_group_id)
+        .map(|g| g.name.clone())
+        .unwrap_or_default();
+    let selected_group_host_count = if is_custom_group_selected {
+        workbench
+            .config
+            .inventory
+            .hosts_in_group(&selected_group_id, "")
+            .len()
+    } else {
+        0
+    };
+
+    // Unmistakable high-contrast monochrome pills:
+    // 1st pill is built-in "不分组" (top-level), followed by all custom groups
+    let make_group_pill = |id: String, label: String, selected: bool, target_gid: String| {
+        div()
+            .id(SharedString::from(id))
+            .cursor_pointer()
+            .px_2p5()
+            .py_1()
+            .rounded(px(6.))
+            .border_1()
+            .text_size(px(12.))
+            .font_weight(if selected {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .bg(if selected {
+                pal.ink_primary
+            } else {
+                pal.field_bg
+            })
+            .border_color(if selected {
+                pal.ink_primary
+            } else {
+                pal.canvas_ring
+            })
+            .text_color(if selected {
+                pal.canvas_bg
+            } else {
+                pal.ink_secondary
+            })
+            .when(!selected, |d| d.hover(move |s| s.bg(pal.pill_hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(m) = &mut this.host_modal {
+                    m.group_id = target_gid.clone();
+                    m.inline_group_mode = InlineGroupMode::None;
+                    m.validation_error = None;
+                    cx.notify();
+                }
+            }))
+            .child(label)
+            .into_any_element()
+    };
+
+    let mut group_pills: Vec<AnyElement> = Vec::with_capacity(workbench.config.inventory.groups.len() + 1);
+    group_pills.push(make_group_pill(
+        "modal-grp-ungrouped".into(),
+        "不分组".into(),
+        !is_custom_group_selected,
+        UNGROUPED_GROUP_ID.to_string(),
+    ));
+    for grp in &workbench.config.inventory.groups {
+        let selected = grp.id == modal.group_id;
+        group_pills.push(make_group_pill(
+            format!("modal-grp-{}", grp.id),
+            grp.name.clone(),
+            selected,
+            grp.id.clone(),
+        ));
+    }
 
     let field_label = |txt: &'static str| {
         div()
@@ -139,6 +240,11 @@ pub fn render_host_editor_modal(
             .text_color(pal.ink_secondary)
             .child(txt)
     };
+
+    let rename_seed = selected_group_name.clone();
+    let del_gid_trigger = selected_group_id.clone();
+    let del_gid_keep = selected_group_id.clone();
+    let del_gid_drop = selected_group_id;
 
     // Top-layer deferred modal with full mouse/hover/scroll/cursor occlusion (zero click-through)
     deferred(
@@ -149,7 +255,7 @@ pub fn render_host_editor_modal(
             .absolute()
             .inset_0()
             .size_full()
-            .bg(hsla(0.0, 0.0, 0.0, 0.62))
+            .bg(hsla(0.0, 0.0, 0.0, 0.68))
             .flex()
             .items_center()
             .justify_center()
@@ -164,8 +270,36 @@ pub fn render_host_editor_modal(
             })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    this.close_host_modal(window, cx);
+                    let in_inline = this
+                        .host_modal
+                        .as_ref()
+                        .map(|m| m.inline_group_mode != InlineGroupMode::None)
+                        .unwrap_or(false);
+                    if in_inline {
+                        if let Some(m) = &mut this.host_modal {
+                            m.inline_group_mode = InlineGroupMode::None;
+                            m.validation_error = None;
+                            cx.notify();
+                        }
+                    } else {
+                        this.close_host_modal(window, cx);
+                    }
                     cx.stop_propagation();
+                } else if ev.keystroke.key == "enter" {
+                    let in_inline_edit = this
+                        .host_modal
+                        .as_ref()
+                        .map(|m| {
+                            matches!(
+                                m.inline_group_mode,
+                                InlineGroupMode::Creating | InlineGroupMode::Renaming
+                            )
+                        })
+                        .unwrap_or(false);
+                    if in_inline_edit {
+                        this.commit_inline_group_action(cx);
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .child(
@@ -173,10 +307,10 @@ pub fn render_host_editor_modal(
                     .id("host-modal-card")
                     .occlude()
                     .cursor_default()
-                    .w(px(460.))
+                    .w(px(480.))
                     .p_5()
                     .gap_3p5()
-                    .rounded(px(14.))
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(pal.canvas_ring)
                     .bg(pal.drawer_bg)
@@ -197,8 +331,8 @@ pub fn render_host_editor_modal(
                                     .gap_2()
                                     .child(
                                         Icon::new(IconName::Globe)
-                                            .size(px(16.))
-                                            .text_color(pal.accent),
+                                            .size(px(15.))
+                                            .text_color(pal.ink_primary),
                                     )
                                     .child(
                                         div()
@@ -222,12 +356,232 @@ pub fn render_host_editor_modal(
                                     })),
                             ),
                     )
-                    // Group selector
+                    // Group selector + Inline Create / Rename / Delete controls
                     .child(
                         v_flex()
                             .gap_1p5()
-                            .child(field_label("所属分组"))
-                            .child(h_flex().gap_1p5().flex_wrap().children(group_pills)),
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(field_label("所属分组"))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("modal-grp-btn-new")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Plus)
+                                                    .label("新建分组")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        if let Some(m) = &mut this.host_modal {
+                                                            m.inline_group_mode =
+                                                                InlineGroupMode::Creating;
+                                                            m.validation_error = None;
+                                                            m.inline_group_input.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_value("", window, cx)
+                                                                },
+                                                            );
+                                                            let fh = m
+                                                                .inline_group_input
+                                                                .read(cx)
+                                                                .focus_handle(cx);
+                                                            fh.focus(window, cx);
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            )
+                                            .when(is_custom_group_selected, |row| {
+                                                row.child(
+                                                    Button::new("modal-grp-btn-rename")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("重命名")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if let Some(m) =
+                                                                    &mut this.host_modal
+                                                                {
+                                                                    m.inline_group_mode =
+                                                                        InlineGroupMode::Renaming;
+                                                                    m.validation_error = None;
+                                                                    m.inline_group_input.update(
+                                                                        cx,
+                                                                        |s, cx| {
+                                                                            s.set_value(
+                                                                                &rename_seed,
+                                                                                window,
+                                                                                cx,
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                    let fh = m
+                                                                        .inline_group_input
+                                                                        .read(cx)
+                                                                        .focus_handle(cx);
+                                                                    fh.focus(window, cx);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("modal-grp-btn-delete")
+                                                        .xsmall()
+                                                        .danger()
+                                                        .ghost()
+                                                        .label("删除")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if selected_group_host_count == 0 {
+                                                                    this.delete_group(
+                                                                        &del_gid_trigger,
+                                                                        false,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                } else if let Some(m) =
+                                                                    &mut this.host_modal
+                                                                {
+                                                                    m.inline_group_mode =
+                                                                        InlineGroupMode::ConfirmDelete;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(h_flex().gap_1p5().flex_wrap().children(group_pills))
+                            // Inline Create / Rename Bar
+                            .when(
+                                matches!(
+                                    inline_mode,
+                                    InlineGroupMode::Creating | InlineGroupMode::Renaming
+                                ),
+                                |this| {
+                                    let is_creating = inline_mode == InlineGroupMode::Creating;
+                                    this.child(
+                                        h_flex()
+                                            .mt_1()
+                                            .p_2()
+                                            .gap_1p5()
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(pal.subtle_line)
+                                            .bg(pal.field_bg)
+                                            .items_center()
+                                            .child(
+                                                div().flex_1().child(
+                                                    Input::new(&modal.inline_group_input)
+                                                        .xsmall()
+                                                        .cleanable(true),
+                                                ),
+                                            )
+                                            .child(
+                                                Button::new("modal-grp-inline-ok")
+                                                    .xsmall()
+                                                    .primary()
+                                                    .label(if is_creating { "添加" } else { "保存" })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.commit_inline_group_action(cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("modal-grp-inline-cancel")
+                                                    .xsmall()
+                                                    .secondary()
+                                                    .label("取消")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(m) = &mut this.host_modal {
+                                                            m.inline_group_mode =
+                                                                InlineGroupMode::None;
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            ),
+                                    )
+                                },
+                            )
+                            // Inline Delete Confirmation when selected group still has hosts
+                            .when(inline_mode == InlineGroupMode::ConfirmDelete, |this| {
+                                this.child(
+                                    v_flex()
+                                        .mt_1()
+                                        .p_2p5()
+                                        .gap_2()
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(pal.subtle_line)
+                                        .bg(pal.field_bg)
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(pal.ink_secondary)
+                                                .child(format!(
+                                                    "「{selected_group_name}」包含 {selected_group_host_count} 台主机，确认删除方式："
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .justify_end()
+                                                .child(
+                                                    Button::new("modal-grp-del-cancel")
+                                                        .xsmall()
+                                                        .secondary()
+                                                        .label("取消")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(m) = &mut this.host_modal {
+                                                                m.inline_group_mode =
+                                                                    InlineGroupMode::None;
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("modal-grp-del-drop")
+                                                        .xsmall()
+                                                        .danger()
+                                                        .outline()
+                                                        .label("连同主机删除")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.delete_group(
+                                                                    &del_gid_drop,
+                                                                    true,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("modal-grp-del-keep")
+                                                        .xsmall()
+                                                        .danger()
+                                                        .label("仅删分组 (移至顶层)")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.delete_group(
+                                                                    &del_gid_keep,
+                                                                    false,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                            }),
                     )
                     // Name
                     .child(
@@ -291,11 +645,29 @@ pub fn render_host_editor_modal(
                                         h_flex()
                                             .gap_1()
                                             .child(
-                                                Button::new("auth-mode-pwd")
-                                                    .xsmall()
-                                                    .outline()
-                                                    .selected(!use_key)
-                                                    .label("密码")
+                                                div()
+                                                    .id("auth-mode-pwd")
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(5.))
+                                                    .border_1()
+                                                    .text_size(px(12.))
+                                                    .bg(if !use_key {
+                                                        pal.ink_primary
+                                                    } else {
+                                                        pal.field_bg
+                                                    })
+                                                    .border_color(if !use_key {
+                                                        pal.ink_primary
+                                                    } else {
+                                                        pal.canvas_ring
+                                                    })
+                                                    .text_color(if !use_key {
+                                                        pal.canvas_bg
+                                                    } else {
+                                                        pal.ink_secondary
+                                                    })
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         if let Some(m) = &mut this.host_modal {
                                                             m.use_private_key = false;
@@ -304,23 +676,47 @@ pub fn render_host_editor_modal(
                                                             });
                                                             cx.notify();
                                                         }
-                                                    })),
+                                                    }))
+                                                    .child("密码"),
                                             )
                                             .child(
-                                                Button::new("auth-mode-key")
-                                                    .xsmall()
-                                                    .outline()
-                                                    .selected(use_key)
-                                                    .label("私钥文件")
+                                                div()
+                                                    .id("auth-mode-key")
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(5.))
+                                                    .border_1()
+                                                    .text_size(px(12.))
+                                                    .bg(if use_key {
+                                                        pal.ink_primary
+                                                    } else {
+                                                        pal.field_bg
+                                                    })
+                                                    .border_color(if use_key {
+                                                        pal.ink_primary
+                                                    } else {
+                                                        pal.canvas_ring
+                                                    })
+                                                    .text_color(if use_key {
+                                                        pal.canvas_bg
+                                                    } else {
+                                                        pal.ink_secondary
+                                                    })
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         if let Some(m) = &mut this.host_modal {
                                                             m.use_private_key = true;
                                                             m.secret_input.update(cx, |s, cx| {
-                                                                s.set_value("~/.ssh/id_ed25519", window, cx);
+                                                                s.set_value(
+                                                                    "~/.ssh/id_ed25519",
+                                                                    window,
+                                                                    cx,
+                                                                );
                                                             });
                                                             cx.notify();
                                                         }
-                                                    })),
+                                                    }))
+                                                    .child("私钥文件"),
                                             ),
                                     ),
                             )
@@ -339,12 +735,7 @@ pub fn render_host_editor_modal(
                             }),
                     )
                     .when_some(modal.validation_error.clone(), |this, err| {
-                        this.child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(pal.danger)
-                                .child(err),
-                        )
+                        this.child(div().text_size(px(12.5)).text_color(pal.danger).child(err))
                     })
                     // Footer Actions
                     .child(
@@ -352,20 +743,18 @@ pub fn render_host_editor_modal(
                             .pt_1()
                             .justify_between()
                             .items_center()
-                            .child(
-                                div().when_some(editing_id_for_del, |this, id| {
-                                    this.child(
-                                        Button::new("modal-delete-host")
-                                            .small()
-                                            .danger()
-                                            .ghost()
-                                            .label("删除主机")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.delete_host(&id, window, cx);
-                                            })),
-                                    )
-                                }),
-                            )
+                            .child(div().when_some(editing_id_for_del, |this, id| {
+                                this.child(
+                                    Button::new("modal-delete-host")
+                                        .small()
+                                        .danger()
+                                        .ghost()
+                                        .label("删除主机")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_host(&id, window, cx);
+                                        })),
+                                )
+                            }))
                             .child(
                                 h_flex()
                                     .gap_2()
