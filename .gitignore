@@ -1,0 +1,16 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# Local runtime data & temporary credentials
+/.snshell/
+*.pem
+*.key
+*.ppk
+*.log
+
+# IDE & OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

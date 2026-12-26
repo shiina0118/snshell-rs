@@ -1,0 +1,17 @@
+[package]
+name = "snshell-ui"
+description = "GPUI Kit desktop workbench views for snshell-rs (Host Tree, Live Server Monitor, Terminal, SFTP Manager)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+snshell-core.workspace = true
+snshell-monitor.workspace = true
+snshell-sftp.workspace = true
+snshell-ssh.workspace = true
+snshell-terminal.workspace = true
+
+[lints]
+workspace = true

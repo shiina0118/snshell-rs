@@ -1,0 +1,15 @@
+[package]
+name = "snshell-core"
+description = "Core domain models, host inventory, session state, and configuration schemas for snshell-rs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

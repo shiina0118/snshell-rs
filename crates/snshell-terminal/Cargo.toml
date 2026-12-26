@@ -1,0 +1,15 @@
+[package]
+name = "snshell-terminal"
+description = "Terminal emulation grid state, interactive command buffer, and local PTY adapter for snshell-rs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+portable-pty.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true
