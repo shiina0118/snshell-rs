@@ -417,7 +417,7 @@ pub fn render_terminal_pane(
                                 .tooltip(
                                     "粘贴剪贴板 (Ctrl+Shift+V / 右键；普通命令行下支持 Ctrl+V)",
                                 )
-                                .icon(IconName::Copy)
+                                .icon(Icon::empty().path("icons/clipboard-paste.svg"))
                                 .label("粘贴")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.paste_from_clipboard(cx);
@@ -538,6 +538,7 @@ pub fn render_terminal_pane(
                     if this.host_modal.is_some()
                         || this.group_modal.is_some()
                         || this.quick_cmd_modal.is_some()
+                        || this.sftp_modal.is_some()
                     {
                         return;
                     }

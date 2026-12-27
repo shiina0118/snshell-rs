@@ -2,7 +2,9 @@ pub mod entry;
 pub mod transfer;
 
 pub use entry::{
-    RemoteEntry, RemoteFileKind, parse_remote_ls_output, posix_shell_quote, resolve_posix_path,
+    RemoteEntry, RemoteFileKind, parse_octal_mode_str, parse_posix_permissions_mode,
+    parse_remote_ls_output, posix_shell_quote, resolve_posix_path, split_filename_for_copy,
+    validate_remote_entry_name,
 };
 pub use transfer::{TransferDirection, TransferItem, TransferQueue, TransferStatus};
 
@@ -17,6 +19,24 @@ mod tests {
         assert_eq!(resolve_posix_path("/", ".."), "/");
         assert_eq!(resolve_posix_path("/var/log", "~"), "/root");
         assert_eq!(posix_shell_quote("/opt/my 'app'/a.sh"), "'/opt/my '\\''app'\\''/a.sh'");
+    }
+
+    #[test]
+    fn parses_permissions_octal_and_copy_names() {
+        assert_eq!(parse_posix_permissions_mode("-rwxr-xr-x"), Some(0o755));
+        assert_eq!(parse_posix_permissions_mode("drwx------"), Some(0o700));
+        assert_eq!(parse_posix_permissions_mode("-rw-r--r--"), Some(0o644));
+        assert_eq!(parse_posix_permissions_mode("drwxr-sr-t"), Some(0o3755));
+        assert_eq!(parse_octal_mode_str("755"), Some(0o755));
+        assert_eq!(parse_octal_mode_str("0644"), Some(0o644));
+        assert_eq!(parse_octal_mode_str("888"), None);
+        assert_eq!(parse_octal_mode_str("75"), None);
+        assert_eq!(split_filename_for_copy("install.sh"), ("install", ".sh"));
+        assert_eq!(split_filename_for_copy("mengka"), ("mengka", ""));
+        assert_eq!(split_filename_for_copy(".env"), (".env", ""));
+        assert!(validate_remote_entry_name("ok.txt").is_ok());
+        assert!(validate_remote_entry_name("..").is_err());
+        assert!(validate_remote_entry_name("a/b").is_err());
     }
 
     #[test]

@@ -53,6 +53,114 @@ impl RemoteEntry {
             format!("{} B", self.size_bytes)
         }
     }
+
+    /// Parses standard POSIX `ls -l` permission text (e.g. `-rwxr-xr-x`, `drwxr-x---`)
+    /// into its 3-digit octal mode (e.g. `0o755`, `0o750`).
+    pub fn octal_mode(&self) -> Option<u16> {
+        parse_posix_permissions_mode(&self.permissions)
+    }
+
+    /// Formats the entry's permission mode as a 3-digit octal string like `"755"` or `"644"`.
+    pub fn octal_mode_string(&self) -> String {
+        self.octal_mode()
+            .map(|m| format!("{:03o}", m & 0o777))
+            .unwrap_or_else(|| {
+                if self.kind.is_dir_like() {
+                    "755".into()
+                } else {
+                    "644".into()
+                }
+            })
+    }
+}
+
+/// Parses a POSIX symbolic permission string like `"-rwxr-xr-x"` or `"drwxr-sr-t"` into octal mode bits.
+pub fn parse_posix_permissions_mode(perms: &str) -> Option<u16> {
+    let chars: Vec<char> = perms.chars().collect();
+    if chars.len() < 10 {
+        return None;
+    }
+    let mut mode: u16 = 0;
+    // Owner (r, w, x/s/S)
+    if chars[1] == 'r' {
+        mode |= 0o400;
+    }
+    if chars[2] == 'w' {
+        mode |= 0o200;
+    }
+    match chars[3] {
+        'x' => mode |= 0o100,
+        's' => mode |= 0o4100,
+        'S' => mode |= 0o4000,
+        _ => {}
+    }
+    // Group (r, w, x/s/S)
+    if chars[4] == 'r' {
+        mode |= 0o040;
+    }
+    if chars[5] == 'w' {
+        mode |= 0o020;
+    }
+    match chars[6] {
+        'x' => mode |= 0o010,
+        's' => mode |= 0o2010,
+        'S' => mode |= 0o2000,
+        _ => {}
+    }
+    // Other (r, w, x/t/T)
+    if chars[7] == 'r' {
+        mode |= 0o004;
+    }
+    if chars[8] == 'w' {
+        mode |= 0o002;
+    }
+    match chars[9] {
+        'x' => mode |= 0o001,
+        't' => mode |= 0o1001,
+        'T' => mode |= 0o1000,
+        _ => {}
+    }
+    Some(mode)
+}
+
+/// Validates and normalizes an octal chmod string (`"755"`, `"0644"`, etc.) into its canonical form.
+pub fn parse_octal_mode_str(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    if !(3..=4).contains(&trimmed.len()) {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return None;
+    }
+    u16::from_str_radix(trimmed, 8).ok()
+}
+
+/// Splits a filename into `(stem, extension_with_dot)` for generating readable copy names
+/// such as `install_copy.sh` or `mengka_copy`.
+pub fn split_filename_for_copy(name: &str) -> (&str, &str) {
+    if let Some(dot_idx) = name.rfind('.')
+        && dot_idx > 0
+        && dot_idx + 1 < name.len()
+    {
+        (&name[..dot_idx], &name[dot_idx..])
+    } else {
+        (name, "")
+    }
+}
+
+/// Validates a single remote file/folder basename (no path separators, not `.` or `..`).
+pub fn validate_remote_entry_name(name: &str) -> Result<&str, &'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("名称不能为空");
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("名称不能为 . 或 ..");
+    }
+    if trimmed.contains('/') || trimmed.contains('\0') {
+        return Err("名称不能包含 / 或非法字符");
+    }
+    Ok(trimmed)
 }
 
 /// Safely quotes an arbitrary POSIX file/directory path for single-quoted `sh` arguments.

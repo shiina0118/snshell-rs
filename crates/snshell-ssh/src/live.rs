@@ -20,6 +20,7 @@ use snshell_core::{AuthMethod, ConnectionState, HostProfile};
 use snshell_monitor::{LiveProbeTracker, REMOTE_PROBE_SCRIPT, ServerSnapshot};
 use snshell_sftp::{
     RemoteEntry, TransferDirection, parse_remote_ls_output, posix_shell_quote, resolve_posix_path,
+    split_filename_for_copy,
 };
 use snshell_terminal::SharedTerminalState;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -53,6 +54,13 @@ pub enum SftpEvent {
         file_name: String,
         error: String,
     },
+    ActionCompleted {
+        message: String,
+        refresh_dir: String,
+    },
+    ActionFailed {
+        error: String,
+    },
 }
 
 enum SshCommand {
@@ -76,6 +84,12 @@ enum SshCommand {
         local_path: PathBuf,
         file_name: String,
         total_bytes: u64,
+    },
+    ExecSftpAction {
+        script: String,
+        success_msg: String,
+        refresh_dir: String,
+        timeout_secs: u64,
     },
     Disconnect,
 }
@@ -233,6 +247,156 @@ impl LiveSshSession {
             local_path,
             file_name,
             total_bytes,
+        });
+    }
+
+    pub fn request_rename_entry(
+        &self,
+        old_path: String,
+        new_path: String,
+        new_name: String,
+        refresh_dir: String,
+    ) {
+        let old_q = posix_shell_quote(&old_path);
+        let new_q = posix_shell_quote(&new_path);
+        let script = format!(
+            "if [ -e {new_q} ] || [ -L {new_q} ]; then echo '目标名称已存在' >&2; exit 1; fi; mv -- {old_q} {new_q}"
+        );
+        let _ = self.cmd_tx.send(SshCommand::ExecSftpAction {
+            script,
+            success_msg: format!("已重命名为「{new_name}」"),
+            refresh_dir,
+            timeout_secs: 15,
+        });
+    }
+
+    pub fn request_copy_entry(
+        &self,
+        source_path: String,
+        target_dir: String,
+        source_name: String,
+        refresh_dir: String,
+    ) {
+        let dest_path = resolve_posix_path(&target_dir, &source_name);
+        let (stem, ext) = split_filename_for_copy(&source_name);
+        let stem_copy_path = resolve_posix_path(&target_dir, &format!("{stem}_copy"));
+        let src_q = posix_shell_quote(&source_path);
+        let dest_q = posix_shell_quote(&dest_path);
+        let stem_q = posix_shell_quote(&stem_copy_path);
+        let ext_q = posix_shell_quote(ext);
+        let script = format!(
+            "src={src_q}; dest={dest_q}; \
+             if [ -e \"$dest\" ] || [ -L \"$dest\" ]; then \
+               n=1; \
+               while :; do \
+                 if [ \"$n\" -eq 1 ]; then cand={stem_q}{ext_q}; else cand={stem_q}_\"$n\"{ext_q}; fi; \
+                 if [ ! -e \"$cand\" ] && [ ! -L \"$cand\" ]; then dest=\"$cand\"; break; fi; \
+                 n=$((n + 1)); \
+               done; \
+             fi; \
+             cp -Rp -- \"$src\" \"$dest\""
+        );
+        let _ = self.cmd_tx.send(SshCommand::ExecSftpAction {
+            script,
+            success_msg: format!("已粘贴「{source_name}」"),
+            refresh_dir,
+            timeout_secs: 120,
+        });
+    }
+
+    pub fn request_move_entry(
+        &self,
+        source_path: String,
+        target_dir: String,
+        source_name: String,
+        refresh_dir: String,
+    ) {
+        let dest_path = resolve_posix_path(&target_dir, &source_name);
+        let src_q = posix_shell_quote(&source_path);
+        let dest_q = posix_shell_quote(&dest_path);
+        let script = format!(
+            "if [ -e {dest_q} ] || [ -L {dest_q} ]; then echo '目标位置已存在同名项' >&2; exit 1; fi; mv -- {src_q} {dest_q}"
+        );
+        let _ = self.cmd_tx.send(SshCommand::ExecSftpAction {
+            script,
+            success_msg: format!("已移动「{source_name}」"),
+            refresh_dir,
+            timeout_secs: 60,
+        });
+    }
+
+    pub fn request_delete_entry(
+        &self,
+        remote_path: String,
+        is_dir: bool,
+        name: String,
+        refresh_dir: String,
+    ) {
+        let normalized = resolve_posix_path("/", &remote_path);
+        if normalized == "/" || normalized.is_empty() {
+            self.sftp_queue.push(SftpEvent::ActionFailed {
+                error: "拒绝删除根目录 /".into(),
+            });
+            return;
+        }
+        let path_q = posix_shell_quote(&normalized);
+        let script = if is_dir {
+            format!("rm -rf -- {path_q}")
+        } else {
+            format!("rm -f -- {path_q}")
+        };
+        let _ = self.cmd_tx.send(SshCommand::ExecSftpAction {
+            script,
+            success_msg: format!("已删除「{name}」"),
+            refresh_dir,
+            timeout_secs: 90,
+        });
+    }
+
+    pub fn request_chmod_entry(
+        &self,
+        remote_path: String,
+        mode_octal: String,
+        recursive: bool,
+        name: String,
+        refresh_dir: String,
+    ) {
+        let path_q = posix_shell_quote(&remote_path);
+        let flag = if recursive { "-R " } else { "" };
+        let script = format!("chmod {flag}{mode_octal} -- {path_q}");
+        let _ = self.cmd_tx.send(SshCommand::ExecSftpAction {
+            script,
+            success_msg: format!("已将「{name}」权限修改为 {mode_octal}"),
+            refresh_dir,
+            timeout_secs: 60,
+        });
+    }
+
+    pub fn request_create_dir(&self, parent_dir: String, folder_name: String) {
+        let dest = resolve_posix_path(&parent_dir, &folder_name);
+        let dest_q = posix_shell_quote(&dest);
+        let script = format!(
+            "if [ -e {dest_q} ] || [ -L {dest_q} ]; then echo '目标名称已存在' >&2; exit 1; fi; mkdir -- {dest_q}"
+        );
+        let _ = self.cmd_tx.send(SshCommand::ExecSftpAction {
+            script,
+            success_msg: format!("已新建文件夹「{folder_name}」"),
+            refresh_dir: parent_dir,
+            timeout_secs: 15,
+        });
+    }
+
+    pub fn request_create_file(&self, parent_dir: String, file_name: String) {
+        let dest = resolve_posix_path(&parent_dir, &file_name);
+        let dest_q = posix_shell_quote(&dest);
+        let script = format!(
+            "if [ -e {dest_q} ] || [ -L {dest_q} ]; then echo '目标名称已存在' >&2; exit 1; fi; : > {dest_q}"
+        );
+        let _ = self.cmd_tx.send(SshCommand::ExecSftpAction {
+            script,
+            success_msg: format!("已新建文件「{file_name}」"),
+            refresh_dir: parent_dir,
+            timeout_secs: 15,
         });
     }
 
@@ -493,6 +657,34 @@ async fn run_ssh_session(
                                     id,
                                     file_name,
                                     error: "无法打开 SSH 文件下载通道".into(),
+                                });
+                            }
+                        }
+                    }
+                    Some(SshCommand::ExecSftpAction {
+                        script,
+                        success_msg,
+                        refresh_dir,
+                        timeout_secs,
+                    }) => {
+                        match tokio::time::timeout(Duration::from_secs(6), session.channel_open_session()).await {
+                            Ok(Ok(ch)) => {
+                                let q = sftp_queue.clone();
+                                tokio::spawn(async move {
+                                    run_remote_sftp_action_task(
+                                        ch,
+                                        script,
+                                        success_msg,
+                                        refresh_dir,
+                                        timeout_secs,
+                                        q,
+                                    )
+                                    .await;
+                                });
+                            }
+                            _ => {
+                                sftp_queue.push(SftpEvent::ActionFailed {
+                                    error: "打开远端操作通道超时".into(),
                                 });
                             }
                         }
@@ -784,6 +976,57 @@ async fn run_remote_download_task(
         direction: TransferDirection::Download,
         file_name,
         remote_dir: String::new(),
+    });
+}
+
+async fn run_remote_sftp_action_task(
+    mut ch: Channel<Msg>,
+    script: String,
+    success_msg: String,
+    refresh_dir: String,
+    timeout_secs: u64,
+    queue: Arc<SftpEventQueue>,
+) {
+    if tokio::time::timeout(Duration::from_secs(6), ch.exec(true, script.as_str()))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_none()
+    {
+        queue.push(SftpEvent::ActionFailed {
+            error: "执行远端文件操作失败".into(),
+        });
+        return;
+    }
+
+    let mut stderr = Vec::new();
+    let mut exit_code: Option<u32> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(10));
+
+    while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, ch.wait()).await {
+        match msg {
+            ChannelMsg::ExtendedData { data, .. } => stderr.extend_from_slice(&data),
+            ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+            ChannelMsg::Eof | ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+
+    if exit_code.is_some_and(|code| code != 0) {
+        let err_txt = String::from_utf8_lossy(&stderr).trim().to_string();
+        queue.push(SftpEvent::ActionFailed {
+            error: if err_txt.is_empty() {
+                "远端文件操作失败（请检查权限或路径）".into()
+            } else {
+                short_err(&err_txt)
+            },
+        });
+        return;
+    }
+
+    queue.push(SftpEvent::ActionCompleted {
+        message: success_msg,
+        refresh_dir,
     });
 }
 

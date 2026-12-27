@@ -19,7 +19,10 @@ use snshell_core::{
     UNGROUPED_GROUP_ID, cleanup_rdp_artifacts, delete_rdp_credential, launch_native_rdp,
 };
 use snshell_monitor::ServerSnapshot;
-use snshell_sftp::{RemoteEntry, TransferDirection, TransferQueue, resolve_posix_path};
+use snshell_sftp::{
+    RemoteEntry, RemoteFileKind, TransferDirection, TransferQueue, parse_octal_mode_str,
+    posix_shell_quote, resolve_posix_path, validate_remote_entry_name,
+};
 use snshell_ssh::{LiveSshSession, SftpEvent, TunnelRegistry};
 use snshell_terminal::{SharedTerminalState, TerminalRenderSnapshot};
 use uuid::Uuid;
@@ -32,6 +35,10 @@ use crate::{
     monitor_panel::render_micro_status_bar,
     palette::ArcPalette,
     quick_command_form::{QuickCommandModal, render_quick_command_modal},
+    sftp_menu::{
+        SftpActionModal, SftpClipboardItem, SftpClipboardMode, SftpContextMenuState,
+        SftpContextMenuTarget, render_sftp_action_modal, render_sftp_context_menu,
+    },
     sftp_panel::render_sftp_drawer,
     terminal_view::{TerminalViewportMetrics, render_terminal_pane},
 };
@@ -197,6 +204,9 @@ pub struct SnShellWorkbench {
     pub host_modal: Option<HostEditorModal>,
     pub group_modal: Option<GroupEditorModal>,
     pub quick_cmd_modal: Option<QuickCommandModal>,
+    pub sftp_context_menu: Option<SftpContextMenuState>,
+    pub sftp_clipboard: Option<SftpClipboardItem>,
+    pub sftp_modal: Option<SftpActionModal>,
     _subscriptions: Vec<Subscription>,
     _frame_pump_task: Task<()>,
     _telemetry_task: Task<()>,
@@ -296,6 +306,9 @@ impl SnShellWorkbench {
             host_modal: None,
             group_modal: None,
             quick_cmd_modal: None,
+            sftp_context_menu: None,
+            sftp_clipboard: None,
+            sftp_modal: None,
             _subscriptions: vec![search_sub, quick_sub, sftp_path_sub],
             _frame_pump_task: frame_pump_task,
             _telemetry_task: telemetry_task,
@@ -440,6 +453,25 @@ impl SnShellWorkbench {
                         }
                         SftpEvent::TransferFailed { id, error, .. } => {
                             self.transfer_queue.fail_transfer(id, error);
+                        }
+                        SftpEvent::ActionCompleted {
+                            message,
+                            refresh_dir,
+                        } => {
+                            let target_refresh = if refresh_dir.is_empty() {
+                                tab.sftp_dir.clone()
+                            } else {
+                                refresh_dir
+                            };
+                            tab.sftp_loading = true;
+                            tab.sftp_error = None;
+                            tab.session.request_list_dir(target_refresh);
+                            toast_to_show = Some(message);
+                        }
+                        SftpEvent::ActionFailed { error } => {
+                            tab.sftp_loading = false;
+                            tab.sftp_error = Some(error.clone());
+                            toast_to_show = Some(error);
                         }
                     }
                     dirty = true;
@@ -888,6 +920,8 @@ impl SnShellWorkbench {
         initial_focus.focus(window, cx);
         self.group_modal = None;
         self.quick_cmd_modal = None;
+        self.sftp_context_menu = None;
+        self.sftp_modal = None;
         self.open_host_menu_id = None;
         self.confirming_delete_host_id = None;
         self.host_modal = Some(modal);
@@ -1229,6 +1263,8 @@ impl SnShellWorkbench {
         }
         self.host_modal = None;
         self.quick_cmd_modal = None;
+        self.sftp_context_menu = None;
+        self.sftp_modal = None;
         self.open_host_menu_id = None;
         self.confirming_delete_host_id = None;
         self.group_modal = Some(modal);
@@ -1432,6 +1468,7 @@ impl SnShellWorkbench {
         if ix >= self.tabs.len() {
             return;
         }
+        self.sftp_context_menu = None;
         self.tabs.remove(ix);
         if self.tabs.is_empty() {
             self.active_tab_ix = None;
@@ -1468,6 +1505,8 @@ impl SnShellWorkbench {
         focus.focus(window, cx);
         self.host_modal = None;
         self.group_modal = None;
+        self.sftp_context_menu = None;
+        self.sftp_modal = None;
         self.open_host_menu_id = None;
         self.confirming_delete_host_id = None;
         self.quick_cmd_modal = Some(modal);
@@ -1620,6 +1659,7 @@ impl SnShellWorkbench {
         if let Some(ix) = self.active_tab_ix
             && let Some(tab) = self.tabs.get_mut(ix)
         {
+            self.sftp_context_menu = None;
             tab.sftp_dir = normalized.clone();
             tab.sftp_loading = true;
             tab.sftp_error = None;
@@ -1632,6 +1672,521 @@ impl SnShellWorkbench {
             }
             cx.notify();
         }
+    }
+
+    pub fn open_sftp_entry_context_menu(
+        &mut self,
+        entry: RemoteEntry,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_host_menu_id = None;
+        self.confirming_delete_host_id = None;
+        self.sftp_context_menu = Some(SftpContextMenuState {
+            position,
+            target: SftpContextMenuTarget::Entry(entry),
+            confirming_delete: false,
+        });
+        cx.notify();
+    }
+
+    pub fn open_sftp_blank_context_menu(
+        &mut self,
+        current_dir: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_host_menu_id = None;
+        self.confirming_delete_host_id = None;
+        self.sftp_context_menu = Some(SftpContextMenuState {
+            position,
+            target: SftpContextMenuTarget::BlankArea { current_dir },
+            confirming_delete: false,
+        });
+        cx.notify();
+    }
+
+    pub fn close_sftp_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.sftp_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn cd_terminal_to_sftp_dir(
+        &mut self,
+        target_dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sftp_context_menu = None;
+        let normalized = resolve_posix_path("/", &target_dir);
+        let cmd = format!("cd -- {}\r", posix_shell_quote(&normalized));
+        self.send_bytes_to_active_tab(cmd.as_bytes(), cx);
+        self.terminal_focus.focus(window, cx);
+        self.show_clipboard_feedback(format!("终端已进入 {normalized}"), cx);
+    }
+
+    pub fn set_sftp_clipboard(
+        &mut self,
+        entry: &RemoteEntry,
+        mode: SftpClipboardMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host_id) = self.active_tab().map(|t| t.host_id.clone()) else {
+            return;
+        };
+        self.sftp_context_menu = None;
+        self.sftp_clipboard = Some(SftpClipboardItem {
+            host_id,
+            source_path: entry.full_path.clone(),
+            name: entry.name.clone(),
+            is_dir: entry.kind == RemoteFileKind::Directory,
+            mode,
+        });
+        let msg = match mode {
+            SftpClipboardMode::Copy => format!("已复制「{}」", entry.name),
+            SftpClipboardMode::Cut => format!("已剪切「{}」", entry.name),
+        };
+        self.show_clipboard_feedback(msg, cx);
+    }
+
+    pub fn paste_sftp_clipboard_into(&mut self, target_dir: String, cx: &mut Context<Self>) {
+        self.sftp_context_menu = None;
+        let Some(ix) = self.active_tab_ix else {
+            return;
+        };
+        let Some(active_host_id) = self.tabs.get(ix).map(|t| t.host_id.clone()) else {
+            return;
+        };
+        let Some(clip) = self
+            .sftp_clipboard
+            .as_ref()
+            .filter(|c| c.host_id == active_host_id)
+            .cloned()
+        else {
+            self.show_clipboard_feedback("当前主机暂无可粘贴的远端文件", cx);
+            return;
+        };
+
+        let normalized_target = resolve_posix_path("/", &target_dir);
+        let normalized_src = resolve_posix_path("/", &clip.source_path);
+        if clip.is_dir
+            && (normalized_target == normalized_src
+                || normalized_target.starts_with(&format!("{normalized_src}/")))
+        {
+            self.show_clipboard_feedback("不能将目录粘贴到其自身内部", cx);
+            return;
+        }
+
+        let Some(tab) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        let refresh_dir = tab.sftp_dir.clone();
+        match clip.mode {
+            SftpClipboardMode::Copy => {
+                tab.sftp_loading = true;
+                tab.sftp_error = None;
+                tab.session.request_copy_entry(
+                    clip.source_path,
+                    normalized_target,
+                    clip.name,
+                    refresh_dir,
+                );
+                cx.notify();
+            }
+            SftpClipboardMode::Cut => {
+                let dest = resolve_posix_path(&normalized_target, &clip.name);
+                if dest == normalized_src {
+                    self.sftp_clipboard = None;
+                    self.show_clipboard_feedback("文件已在当前目录中", cx);
+                    return;
+                }
+                tab.sftp_loading = true;
+                tab.sftp_error = None;
+                tab.session.request_move_entry(
+                    clip.source_path,
+                    normalized_target,
+                    clip.name,
+                    refresh_dir,
+                );
+                self.sftp_clipboard = None;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn delete_sftp_entry(&mut self, entry: RemoteEntry, cx: &mut Context<Self>) {
+        self.sftp_context_menu = None;
+        let Some(ix) = self.active_tab_ix else {
+            return;
+        };
+        if let Some(clip) = &self.sftp_clipboard
+            && clip.source_path == entry.full_path
+        {
+            self.sftp_clipboard = None;
+        }
+        if let Some(tab) = self.tabs.get_mut(ix) {
+            let refresh_dir = tab.sftp_dir.clone();
+            tab.sftp_loading = true;
+            tab.sftp_error = None;
+            tab.session.request_delete_entry(
+                entry.full_path,
+                entry.kind == RemoteFileKind::Directory,
+                entry.name,
+                refresh_dir,
+            );
+            cx.notify();
+        }
+    }
+
+    pub fn open_sftp_rename_modal(
+        &mut self,
+        entry: RemoteEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sftp_context_menu = None;
+        self.host_modal = None;
+        self.group_modal = None;
+        self.quick_cmd_modal = None;
+
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新的名称"));
+        name_input.update(cx, |s, cx| s.set_value(&entry.name, window, cx));
+        let sub = cx.subscribe_in(&name_input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.submit_sftp_modal(window, cx);
+            }
+        });
+        let focus = name_input.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+        self.sftp_modal = Some(SftpActionModal::Rename {
+            entry,
+            name_input,
+            validation_error: None,
+            _subscriptions: vec![sub],
+        });
+        cx.notify();
+    }
+
+    pub fn open_sftp_chmod_modal(
+        &mut self,
+        entry: RemoteEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sftp_context_menu = None;
+        self.host_modal = None;
+        self.group_modal = None;
+        self.quick_cmd_modal = None;
+
+        let initial_bits = entry.octal_mode().unwrap_or_else(|| {
+            if entry.kind == RemoteFileKind::Directory {
+                0o755
+            } else {
+                0o644
+            }
+        });
+        let initial_str = if initial_bits > 0o777 {
+            format!("{initial_bits:04o}")
+        } else {
+            format!("{initial_bits:03o}")
+        };
+
+        let mode_input = cx.new(|cx| InputState::new(window, cx).placeholder("755"));
+        mode_input.update(cx, |s, cx| s.set_value(&initial_str, window, cx));
+
+        let sub_change = cx.subscribe(&mode_input, |this, input, ev, cx| {
+            if matches!(ev, InputEvent::Change)
+                && let Some(SftpActionModal::Chmod {
+                    mode_bits,
+                    validation_error,
+                    ..
+                }) = &mut this.sftp_modal
+            {
+                let raw = input.read(cx).value().to_string();
+                if let Some(parsed) = parse_octal_mode_str(&raw) {
+                    *mode_bits = parsed;
+                    *validation_error = None;
+                }
+                cx.notify();
+            }
+        });
+        let sub_enter = cx.subscribe_in(&mode_input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.submit_sftp_modal(window, cx);
+            }
+        });
+
+        let focus = mode_input.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+        self.sftp_modal = Some(SftpActionModal::Chmod {
+            entry,
+            mode_bits: initial_bits,
+            mode_input,
+            recursive: false,
+            validation_error: None,
+            _subscriptions: vec![sub_change, sub_enter],
+        });
+        cx.notify();
+    }
+
+    pub fn open_sftp_create_modal(
+        &mut self,
+        parent_dir: String,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sftp_context_menu = None;
+        self.host_modal = None;
+        self.group_modal = None;
+        self.quick_cmd_modal = None;
+
+        let placeholder = if is_dir {
+            "例如: logs、backup"
+        } else {
+            "例如: config.yaml、deploy.sh"
+        };
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let sub = cx.subscribe_in(&name_input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.submit_sftp_modal(window, cx);
+            }
+        });
+        let focus = name_input.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+        self.sftp_modal = Some(SftpActionModal::CreateEntry {
+            parent_dir,
+            is_dir,
+            name_input,
+            validation_error: None,
+            _subscriptions: vec![sub],
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_sftp_chmod_bit(
+        &mut self,
+        mask: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_input_sync = if let Some(SftpActionModal::Chmod {
+            mode_bits,
+            mode_input,
+            validation_error,
+            ..
+        }) = &mut self.sftp_modal
+        {
+            *mode_bits ^= mask;
+            *validation_error = None;
+            let formatted = if *mode_bits > 0o777 {
+                format!("{:04o}", *mode_bits)
+            } else {
+                format!("{:03o}", *mode_bits)
+            };
+            Some((mode_input.clone(), formatted))
+        } else {
+            None
+        };
+        if let Some((input, val)) = next_input_sync {
+            input.update(cx, |s, cx| s.set_value(val, window, cx));
+            cx.notify();
+        }
+    }
+
+    pub fn set_sftp_chmod_preset(
+        &mut self,
+        preset: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_input_sync = if let Some(SftpActionModal::Chmod {
+            mode_bits,
+            mode_input,
+            validation_error,
+            ..
+        }) = &mut self.sftp_modal
+        {
+            *mode_bits = preset;
+            *validation_error = None;
+            let formatted = format!("{preset:03o}");
+            Some((mode_input.clone(), formatted))
+        } else {
+            None
+        };
+        if let Some((input, val)) = next_input_sync {
+            input.update(cx, |s, cx| s.set_value(val, window, cx));
+            cx.notify();
+        }
+    }
+
+    pub fn close_sftp_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sftp_modal = None;
+        if self.active_tab().is_some() {
+            self.terminal_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_sftp_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        enum PendingOp {
+            Rename {
+                old_path: String,
+                new_path: String,
+                new_name: String,
+            },
+            Chmod {
+                remote_path: String,
+                mode_octal: String,
+                recursive: bool,
+                name: String,
+            },
+            Create {
+                parent_dir: String,
+                is_dir: bool,
+                name: String,
+            },
+            CloseNoOp,
+        }
+
+        let op = match &mut self.sftp_modal {
+            Some(SftpActionModal::Rename {
+                entry,
+                name_input,
+                validation_error,
+                ..
+            }) => {
+                let raw = name_input.read(cx).value().to_string();
+                let new_name = match validate_remote_entry_name(&raw) {
+                    Ok(valid) => valid.to_string(),
+                    Err(msg) => {
+                        *validation_error = Some(msg.into());
+                        cx.notify();
+                        return;
+                    }
+                };
+                if new_name == entry.name {
+                    PendingOp::CloseNoOp
+                } else {
+                    let parent = resolve_posix_path(&entry.full_path, "..");
+                    let new_path = resolve_posix_path(&parent, &new_name);
+                    PendingOp::Rename {
+                        old_path: entry.full_path.clone(),
+                        new_path,
+                        new_name,
+                    }
+                }
+            }
+            Some(SftpActionModal::Chmod {
+                entry,
+                mode_input,
+                recursive,
+                validation_error,
+                ..
+            }) => {
+                let raw = mode_input.read(cx).value().trim().to_string();
+                let Some(parsed) = parse_octal_mode_str(&raw) else {
+                    *validation_error =
+                        Some("请输入有效的 3~4 位八进制权限（如 644、755、0755）".into());
+                    cx.notify();
+                    return;
+                };
+                let canonical = if raw.len() == 4 {
+                    format!("{parsed:04o}")
+                } else {
+                    format!("{parsed:03o}")
+                };
+                PendingOp::Chmod {
+                    remote_path: entry.full_path.clone(),
+                    mode_octal: canonical,
+                    recursive: *recursive && entry.kind == RemoteFileKind::Directory,
+                    name: entry.name.clone(),
+                }
+            }
+            Some(SftpActionModal::CreateEntry {
+                parent_dir,
+                is_dir,
+                name_input,
+                validation_error,
+                ..
+            }) => {
+                let raw = name_input.read(cx).value().to_string();
+                let name = match validate_remote_entry_name(&raw) {
+                    Ok(valid) => valid.to_string(),
+                    Err(msg) => {
+                        *validation_error = Some(msg.into());
+                        cx.notify();
+                        return;
+                    }
+                };
+                PendingOp::Create {
+                    parent_dir: parent_dir.clone(),
+                    is_dir: *is_dir,
+                    name,
+                }
+            }
+            None => return,
+        };
+
+        self.sftp_modal = None;
+        if let Some(ix) = self.active_tab_ix
+            && let Some(tab) = self.tabs.get_mut(ix)
+        {
+            let refresh_dir = tab.sftp_dir.clone();
+            match op {
+                PendingOp::Rename {
+                    old_path,
+                    new_path,
+                    new_name,
+                } => {
+                    if let Some(clip) = &mut self.sftp_clipboard
+                        && clip.source_path == old_path
+                    {
+                        clip.source_path = new_path.clone();
+                        clip.name = new_name.clone();
+                    }
+                    tab.sftp_loading = true;
+                    tab.sftp_error = None;
+                    tab.session
+                        .request_rename_entry(old_path, new_path, new_name, refresh_dir);
+                }
+                PendingOp::Chmod {
+                    remote_path,
+                    mode_octal,
+                    recursive,
+                    name,
+                } => {
+                    tab.sftp_loading = true;
+                    tab.sftp_error = None;
+                    tab.session.request_chmod_entry(
+                        remote_path,
+                        mode_octal,
+                        recursive,
+                        name,
+                        refresh_dir,
+                    );
+                }
+                PendingOp::Create {
+                    parent_dir,
+                    is_dir,
+                    name,
+                } => {
+                    tab.sftp_loading = true;
+                    tab.sftp_error = None;
+                    if is_dir {
+                        tab.session.request_create_dir(parent_dir, name);
+                    } else {
+                        tab.session.request_create_file(parent_dir, name);
+                    }
+                }
+                PendingOp::CloseNoOp => {}
+            }
+        }
+        if self.active_tab().is_some() {
+            self.terminal_focus.focus(window, cx);
+        }
+        cx.notify();
     }
 
     pub fn toggle_path_follow(&mut self, cx: &mut Context<Self>) {
@@ -1840,6 +2395,7 @@ impl Render for SnShellWorkbench {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.active_tab_ix = Some(ix);
+                        this.sftp_context_menu = None;
                         if let Some(tab) = this.tabs.get(ix) {
                             let dir = tab.sftp_dir.clone();
                             this.sftp_path_input
@@ -2138,6 +2694,17 @@ impl Render for SnShellWorkbench {
             .quick_cmd_modal
             .as_ref()
             .map(|modal| render_quick_command_modal(self, modal, pal, cx));
+        let sftp_ctx_menu_overlay = if show_sftp {
+            self.sftp_context_menu
+                .as_ref()
+                .map(|menu| render_sftp_context_menu(self, menu, pal, cx))
+        } else {
+            None
+        };
+        let sftp_modal_overlay = self
+            .sftp_modal
+            .as_ref()
+            .map(|modal| render_sftp_action_modal(modal, pal, cx));
 
         v_flex()
             .id("snshell-arc-root")
@@ -2174,6 +2741,9 @@ impl Render for SnShellWorkbench {
             }))
             .on_action(cx.listener(|this, _: &ToggleSftpDrawer, _, cx| {
                 this.config.layout.show_sftp_panel = !this.config.layout.show_sftp_panel;
+                if !this.config.layout.show_sftp_panel {
+                    this.sftp_context_menu = None;
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewHostConnection, window, cx| {
@@ -2196,5 +2766,7 @@ impl Render for SnShellWorkbench {
             .when_some(modal_overlay, |this, overlay| this.child(overlay))
             .when_some(group_modal_overlay, |this, overlay| this.child(overlay))
             .when_some(quick_cmd_modal_overlay, |this, overlay| this.child(overlay))
+            .when_some(sftp_ctx_menu_overlay, |this, overlay| this.child(overlay))
+            .when_some(sftp_modal_overlay, |this, overlay| this.child(overlay))
     }
 }

@@ -11,7 +11,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use snshell_sftp::{RemoteFileKind, TransferDirection, TransferStatus, resolve_posix_path};
 
-use crate::{palette::ArcPalette, workbench::SnShellWorkbench};
+use crate::{
+    palette::ArcPalette,
+    sftp_menu::SftpClipboardMode,
+    workbench::SnShellWorkbench,
+};
 
 /// Renders the resizable right-hand live SFTP drawer with drag-to-resize left handle,
 /// explicit Upload button, OS external file drag-and-drop upload, editable remote path bar,
@@ -31,8 +35,28 @@ pub fn render_sftp_drawer(
     let is_loading = active_tab.sftp_loading;
     let dir_error = active_tab.sftp_error.clone();
     let follow_cwd = active_tab.descriptor.follow_terminal_cwd;
+    let active_host_id = active_tab.host_id.clone();
     let parent_dir = resolve_posix_path(&current_dir, "..");
     let refresh_dir = current_dir.clone();
+    let blank_ctx_dir = current_dir.clone();
+    let open_ctx_path = workbench
+        .sftp_context_menu
+        .as_ref()
+        .and_then(|m| m.targeted_entry_path())
+        .map(str::to_string);
+    let cut_source_path = workbench
+        .sftp_clipboard
+        .as_ref()
+        .filter(|c| c.host_id == active_host_id && c.mode == SftpClipboardMode::Cut)
+        .map(|c| c.source_path.clone());
+    let clipboard_hint = workbench
+        .sftp_clipboard
+        .as_ref()
+        .filter(|c| c.host_id == active_host_id)
+        .map(|c| match c.mode {
+            SftpClipboardMode::Copy => format!("已复制「{}」· 右键可粘贴", c.name),
+            SftpClipboardMode::Cut => format!("已剪切「{}」· 右键可粘贴移动", c.name),
+        });
 
     let file_rows: Vec<AnyElement> = active_tab
         .sftp_entries
@@ -44,6 +68,10 @@ pub fn render_sftp_drawer(
             let dl_name = entry.name.clone();
             let dl_path = entry.full_path.clone();
             let dl_size = entry.size_bytes;
+            let ctx_entry = entry.clone();
+            let ctx_fallback_dir = current_dir.clone();
+            let is_ctx_target = open_ctx_path.as_deref() == Some(entry.full_path.as_str());
+            let is_cut_item = cut_source_path.as_deref() == Some(entry.full_path.as_str());
 
             let (icon_name, icon_color) = match entry.kind {
                 RemoteFileKind::ParentDir => (IconName::ArrowUp, pal.ink_secondary),
@@ -62,7 +90,30 @@ pub fn render_sftp_drawer(
                 .justify_between()
                 .gap_2()
                 .when(is_dir, |this| this.cursor_pointer())
-                .hover(move |s| s.bg(pal.pill_hover))
+                .when(is_cut_item, |this| this.opacity(0.55))
+                .when(is_ctx_target, |this| this.bg(pal.pill_hover))
+                .when(!is_ctx_target, |this| {
+                    this.hover(move |s| s.bg(pal.pill_hover))
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if ctx_entry.kind == RemoteFileKind::ParentDir {
+                            this.open_sftp_blank_context_menu(
+                                ctx_fallback_dir.clone(),
+                                ev.position,
+                                cx,
+                            );
+                        } else {
+                            this.open_sftp_entry_context_menu(
+                                ctx_entry.clone(),
+                                ev.position,
+                                cx,
+                            );
+                        }
+                    }),
+                )
                 .when(is_dir, |this| {
                     this.on_click(cx.listener(move |this, _, window, cx| {
                         this.navigate_sftp(target_path.clone(), Some(window), cx);
@@ -105,7 +156,7 @@ pub fn render_sftp_drawer(
                                     .xsmall()
                                     .ghost()
                                     .tooltip("下载文件到本地")
-                                    .icon(IconName::ArrowDown)
+                                    .icon(Icon::empty().path("icons/download.svg"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.prompt_and_download_remote_file(
                                             dl_name.clone(),
@@ -313,7 +364,7 @@ pub fn render_sftp_drawer(
                                         .xsmall()
                                         .primary()
                                         .tooltip("选择本地文件上传到当前目录（也支持直接拖入文件）")
-                                        .icon(IconName::ArrowUp)
+                                        .icon(Icon::empty().path("icons/upload.svg"))
                                         .label("上传")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.prompt_and_upload_files(window, cx);
@@ -418,6 +469,17 @@ pub fn render_sftp_drawer(
                         .p_1p5()
                         .gap_0p5()
                         .overflow_y_scrollbar()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_sftp_blank_context_menu(
+                                    blank_ctx_dir.clone(),
+                                    ev.position,
+                                    cx,
+                                );
+                            }),
+                        )
                         .children(file_rows),
                 )
                 // Footer: either active/recent transfers or subtle drag-drop upload hint
@@ -465,7 +527,9 @@ pub fn render_sftp_drawer(
                             .text_size(px(11.))
                             .text_color(pal.ink_muted)
                             .truncate()
-                            .child("支持直接拖入本地文件或点击「上传」传至当前目录"),
+                            .child(clipboard_hint.unwrap_or_else(|| {
+                                "右键文件可管理 · 支持直接拖入本地文件上传".to_string()
+                            })),
                     )
                 }),
         )

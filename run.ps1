@@ -7,12 +7,14 @@ $ErrorActionPreference = "Stop"
 
 # Auto-detect rustup toolchain paths on D:\Rust (or standard %USERPROFILE%\.rustup)
 $rustupBase = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } elseif (Test-Path "D:\Rust\rustup") { "D:\Rust\rustup" } else { Join-Path $HOME ".rustup" }
-$cargoBin   = if ($env:CARGO_HOME)  { Join-Path $env:CARGO_HOME "bin" } elseif (Test-Path "D:\Rust\cargo\bin") { "D:\Rust\cargo\bin" } else { Join-Path $HOME ".cargo\bin" }
+$cargoHome  = if ($env:CARGO_HOME)  { $env:CARGO_HOME }  elseif (Test-Path "D:\Rust\cargo")  { "D:\Rust\cargo" }  else { Join-Path $HOME ".cargo" }
+$cargoBin   = Join-Path $cargoHome "bin"
 
 if (Test-Path $cargoBin) {
     $env:Path = "$cargoBin;$env:Path"
 }
 $env:RUSTUP_HOME = $rustupBase
+$env:CARGO_HOME  = $cargoHome
 if (-not $env:RUST_MIN_STACK) {
     $env:RUST_MIN_STACK = "33554432"
 }
@@ -26,9 +28,10 @@ $shimDir      = Join-Path $PSScriptRoot "target\llvm-shim"
 # automatically provision llvm-dlltool, rust-lld linker shims, COFF windres shim, and d3dcompiler_47 fxc shim.
 if (Test-Path $rustlibBin) {
     New-Item -ItemType Directory -Force $shimDir | Out-Null
+    $hasSystemFxc = [bool](Get-Command fxc.exe -ErrorAction SilentlyContinue)
     $env:Path = "$shimDir;$rustlibBin;$toolchainBin;$env:Path"
 
-    if ((Test-Path $llvmAr) -and -not (Get-Command as.exe -ErrorAction SilentlyContinue)) {
+    if (Test-Path $llvmAr) {
         $shimDlltool = Join-Path $shimDir "dlltool.exe"
         if (-not (Test-Path $shimDlltool)) {
             Copy-Item -Force $llvmAr $shimDlltool
@@ -46,8 +49,10 @@ if (Test-Path $rustlibBin) {
             & rustc --edition 2024 $linkerSrc -O -o $shimLinker
         }
 
-        if (Test-Path $shimLinker) {
+        if (-not $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER -and (Test-Path $shimLinker)) {
             $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = $shimLinker
+        }
+        if (-not $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS) {
             $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-C link-self-contained=yes"
         }
     }
@@ -60,7 +65,7 @@ if (Test-Path $rustlibBin) {
         }
     }
 
-    if (-not $env:GPUI_FXC_PATH -and -not (Get-Command fxc.exe -ErrorAction SilentlyContinue)) {
+    if (-not $env:GPUI_FXC_PATH -and -not $hasSystemFxc) {
         $shimFxc = Join-Path $shimDir "fxc.exe"
         $fxcSrc  = Join-Path $PSScriptRoot "scripts\fxc_shim.rs"
         if ((Test-Path $fxcSrc) -and -not (Test-Path $shimFxc)) {
