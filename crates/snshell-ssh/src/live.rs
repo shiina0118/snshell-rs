@@ -26,6 +26,10 @@ use snshell_terminal::SharedTerminalState;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
+use crate::tar_stream::{
+    TAR_EOF_TRAILER, TarWalkKind, build_tar_header_blocks, collect_directory_entries, padding_len,
+};
+
 /// Asynchronous remote file / transfer events emitted by multiplexed SSH channels.
 #[derive(Debug, Clone)]
 pub enum SftpEvent {
@@ -77,6 +81,12 @@ enum SshCommand {
         local_path: PathBuf,
         remote_dir: String,
         file_name: String,
+    },
+    UploadDir {
+        id: Uuid,
+        local_path: PathBuf,
+        remote_dir: String,
+        folder_name: String,
     },
     DownloadFile {
         id: Uuid,
@@ -230,6 +240,21 @@ impl LiveSshSession {
             local_path,
             remote_dir,
             file_name,
+        });
+    }
+
+    pub fn request_upload_dir(
+        &self,
+        id: Uuid,
+        local_path: PathBuf,
+        remote_dir: String,
+        folder_name: String,
+    ) {
+        let _ = self.cmd_tx.send(SshCommand::UploadDir {
+            id,
+            local_path,
+            remote_dir,
+            folder_name,
         });
     }
 
@@ -629,6 +654,36 @@ async fn run_ssh_session(
                             }
                         }
                     }
+                    Some(SshCommand::UploadDir {
+                        id,
+                        local_path,
+                        remote_dir,
+                        folder_name,
+                    }) => {
+                        match tokio::time::timeout(Duration::from_secs(8), session.channel_open_session()).await {
+                            Ok(Ok(ch)) => {
+                                let q = sftp_queue.clone();
+                                tokio::spawn(async move {
+                                    run_remote_upload_dir_task(
+                                        ch,
+                                        id,
+                                        local_path,
+                                        remote_dir,
+                                        folder_name,
+                                        q,
+                                    )
+                                    .await;
+                                });
+                            }
+                            _ => {
+                                sftp_queue.push(SftpEvent::TransferFailed {
+                                    id,
+                                    file_name: format!("{folder_name}/"),
+                                    error: "无法打开 SSH 目录上传通道".into(),
+                                });
+                            }
+                        }
+                    }
                     Some(SshCommand::DownloadFile {
                         id,
                         remote_path,
@@ -883,6 +938,203 @@ async fn run_remote_upload_task(
         id,
         direction: TransferDirection::Upload,
         file_name,
+        remote_dir,
+    });
+}
+
+async fn run_remote_upload_dir_task(
+    mut ch: Channel<Msg>,
+    id: Uuid,
+    local_path: PathBuf,
+    remote_dir: String,
+    folder_name: String,
+    queue: Arc<SftpEventQueue>,
+) {
+    let display_name = format!("{folder_name}/");
+    let (entries, total_bytes) = match collect_directory_entries(&local_path, &folder_name) {
+        Ok(res) => res,
+        Err(e) => {
+            queue.push(SftpEvent::TransferFailed {
+                id,
+                file_name: display_name,
+                error: short_err(&format!("{e:#}")),
+            });
+            return;
+        }
+    };
+
+    queue.push(SftpEvent::TransferProgress {
+        id,
+        transferred_bytes: 0,
+        total_bytes,
+        speed_mbps: 0.0,
+    });
+
+    let remote_dir_q = posix_shell_quote(&remote_dir);
+    let cmd = format!("mkdir -p -- {remote_dir_q} && cd -- {remote_dir_q} && tar -xf -");
+    if let Err(e) = ch.exec(true, cmd.as_str()).await {
+        queue.push(SftpEvent::TransferFailed {
+            id,
+            file_name: display_name,
+            error: format!("启动远端目录解包失败: {e}"),
+        });
+        return;
+    }
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut sent_bytes: u64 = 0;
+    let started_at = Instant::now();
+    let mut last_report = Instant::now();
+
+    for entry in entries {
+        match entry.kind {
+            TarWalkKind::Directory => {
+                let header = build_tar_header_blocks(&entry.rel_path, true, 0, entry.mtime);
+                if let Err(e) = ch.data(header.as_slice()).await {
+                    queue.push(SftpEvent::TransferFailed {
+                        id,
+                        file_name: display_name,
+                        error: format!("目录上传中断: {e}"),
+                    });
+                    return;
+                }
+            }
+            TarWalkKind::File { local_path, size } => {
+                let mut file = match File::open(&local_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        queue.push(SftpEvent::TransferFailed {
+                            id,
+                            file_name: display_name,
+                            error: format!("读取本地文件失败 ({}): {e}", entry.rel_path),
+                        });
+                        return;
+                    }
+                };
+                // Re-read current length right before writing header so tar alignment is exact.
+                let exact_size = file.metadata().map(|m| m.len()).unwrap_or(size);
+                let header =
+                    build_tar_header_blocks(&entry.rel_path, false, exact_size, entry.mtime);
+                if let Err(e) = ch.data(header.as_slice()).await {
+                    queue.push(SftpEvent::TransferFailed {
+                        id,
+                        file_name: display_name,
+                        error: format!("目录上传中断: {e}"),
+                    });
+                    return;
+                }
+
+                let mut remaining = exact_size;
+                while remaining > 0 {
+                    let to_read = (remaining as usize).min(buf.len());
+                    match file.read(&mut buf[..to_read]) {
+                        Ok(0) => {
+                            // File was truncated concurrently; zero-pad to preserve tar framing.
+                            buf[..to_read].fill(0);
+                            if let Err(e) = ch.data(&buf[..to_read]).await {
+                                queue.push(SftpEvent::TransferFailed {
+                                    id,
+                                    file_name: display_name,
+                                    error: format!("目录上传中断: {e}"),
+                                });
+                                return;
+                            }
+                            remaining -= to_read as u64;
+                            sent_bytes = sent_bytes.saturating_add(to_read as u64);
+                        }
+                        Ok(n) => {
+                            if let Err(e) = ch.data(&buf[..n]).await {
+                                queue.push(SftpEvent::TransferFailed {
+                                    id,
+                                    file_name: display_name,
+                                    error: format!("目录上传中断: {e}"),
+                                });
+                                return;
+                            }
+                            remaining -= n as u64;
+                            sent_bytes = sent_bytes.saturating_add(n as u64);
+                            if last_report.elapsed() >= Duration::from_millis(80)
+                                || sent_bytes >= total_bytes
+                            {
+                                let secs = started_at.elapsed().as_secs_f32().max(0.001);
+                                let speed_mbps = (sent_bytes as f32 / (1024.0 * 1024.0)) / secs;
+                                queue.push(SftpEvent::TransferProgress {
+                                    id,
+                                    transferred_bytes: sent_bytes.min(total_bytes.max(sent_bytes)),
+                                    total_bytes: total_bytes.max(sent_bytes),
+                                    speed_mbps,
+                                });
+                                last_report = Instant::now();
+                            }
+                        }
+                        Err(e) => {
+                            queue.push(SftpEvent::TransferFailed {
+                                id,
+                                file_name: display_name,
+                                error: format!("本地磁盘读取异常: {e}"),
+                            });
+                            return;
+                        }
+                    }
+                }
+
+                let pad = padding_len(exact_size);
+                if pad > 0 {
+                    let zeros = [0u8; 512];
+                    if let Err(e) = ch.data(&zeros[..pad]).await {
+                        queue.push(SftpEvent::TransferFailed {
+                            id,
+                            file_name: display_name,
+                            error: format!("目录上传中断: {e}"),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Err(e) = ch.data(&TAR_EOF_TRAILER[..]).await {
+        queue.push(SftpEvent::TransferFailed {
+            id,
+            file_name: display_name,
+            error: format!("结束目录流写入失败: {e}"),
+        });
+        return;
+    }
+
+    let _ = ch.eof().await;
+
+    let mut stderr = Vec::new();
+    let mut exit_code: Option<u32> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, ch.wait()).await {
+        match msg {
+            ChannelMsg::ExtendedData { data, .. } => stderr.extend_from_slice(&data),
+            ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+
+    if exit_code.is_some_and(|c| c != 0) {
+        let err_msg = String::from_utf8_lossy(&stderr).trim().to_string();
+        queue.push(SftpEvent::TransferFailed {
+            id,
+            file_name: display_name,
+            error: if err_msg.is_empty() {
+                "远端解包目录失败 (请检查目录权限或 tar 命令)".into()
+            } else {
+                short_err(&err_msg)
+            },
+        });
+        return;
+    }
+
+    queue.push(SftpEvent::TransferCompleted {
+        id,
+        direction: TransferDirection::Upload,
+        file_name: display_name,
         remote_dir,
     });
 }

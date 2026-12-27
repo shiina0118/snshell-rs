@@ -3,6 +3,7 @@
 extern crate gpui_kit as gpui;
 
 mod assets;
+mod win_icon;
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
@@ -60,6 +61,7 @@ fn main() {
 
             let app_config = config.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
+                win_icon::apply_process_window_icons();
                 cx.new(|cx| SnShellWorkbench::new(app_config, window, cx))
             })
             .detach_and_log_err(cx);

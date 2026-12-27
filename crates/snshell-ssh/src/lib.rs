@@ -1,5 +1,6 @@
 pub mod client;
 pub mod live;
+pub mod tar_stream;
 pub mod tunnel;
 
 pub use client::{HostKeyPolicy, MultiplexChannelRole, SshConnectionBuilder, SshError};

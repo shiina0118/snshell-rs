@@ -1,5 +1,5 @@
 use gpui_kit::component::{
-    Icon, IconName, Selectable as _, Sizable as _,
+    Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
@@ -9,7 +9,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use snshell_sftp::{RemoteFileKind, TransferDirection, TransferStatus, resolve_posix_path};
+use snshell_sftp::{RemoteFileKind, TransferDirection, TransferStatus};
 
 use crate::{
     palette::ArcPalette,
@@ -34,10 +34,7 @@ pub fn render_sftp_drawer(
     let current_dir = active_tab.sftp_dir.clone();
     let is_loading = active_tab.sftp_loading;
     let dir_error = active_tab.sftp_error.clone();
-    let follow_cwd = active_tab.descriptor.follow_terminal_cwd;
     let active_host_id = active_tab.host_id.clone();
-    let parent_dir = resolve_posix_path(&current_dir, "..");
-    let refresh_dir = current_dir.clone();
     let blank_ctx_dir = current_dir.clone();
     let open_ctx_path = workbench
         .sftp_context_menu
@@ -317,104 +314,15 @@ pub fn render_sftp_drawer(
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                // Top Header Bar: Title + Upload Button + Path Follow + Close
+                // Compact Top Bar: Editable Remote Path Input (Enter to jump) + Close
                 .child(
                     h_flex()
                         .h(px(38.))
-                        .pl_2()
-                        .pr_2p5()
-                        .justify_between()
+                        .px_2()
+                        .gap_1p5()
                         .items_center()
                         .border_b_1()
                         .border_color(pal.subtle_line)
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    Icon::new(IconName::FolderOpen)
-                                        .size(px(14.))
-                                        .text_color(pal.accent),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.ink_primary)
-                                        .truncate()
-                                        .child("SFTP 文件"),
-                                )
-                                .when(is_loading, |row| {
-                                    row.child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(pal.ink_muted)
-                                            .child("读取中..."),
-                                    )
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Button::new("arc-sftp-upload")
-                                        .xsmall()
-                                        .primary()
-                                        .tooltip("选择本地文件上传到当前目录（也支持直接拖入文件）")
-                                        .icon(Icon::empty().path("icons/upload.svg"))
-                                        .label("上传")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.prompt_and_upload_files(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("arc-sftp-follow")
-                                        .xsmall()
-                                        .outline()
-                                        .selected(follow_cwd)
-                                        .tooltip("跟随终端目录自动跳转")
-                                        .label(if follow_cwd { "跟随" } else { "固定" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_path_follow(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("arc-sftp-close")
-                                        .xsmall()
-                                        .ghost()
-                                        .tooltip("收起面板 (Ctrl+E)")
-                                        .icon(IconName::Close)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.config.layout.show_sftp_panel = false;
-                                            let _ = this.config.save_default();
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-                // Editable Address Navigation Bar: Up + Remote Path Input (Enter to jump) + Refresh
-                .child(
-                    h_flex()
-                        .pl_1p5()
-                        .pr_2()
-                        .py_1p5()
-                        .gap_1()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(pal.subtle_line)
-                        .child(
-                            Button::new("arc-sftp-up")
-                                .xsmall()
-                                .ghost()
-                                .tooltip("返回上级目录")
-                                .icon(IconName::ArrowUp)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.navigate_sftp(parent_dir.clone(), Some(window), cx);
-                                })),
-                        )
                         .child(
                             div()
                                 .flex_1()
@@ -432,14 +340,25 @@ pub fn render_sftp_drawer(
                                         .appearance(false),
                                 ),
                         )
+                        .when(is_loading, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .text_color(pal.ink_muted)
+                                    .child("..."),
+                            )
+                        })
                         .child(
-                            Button::new("arc-sftp-refresh")
+                            Button::new("arc-sftp-close")
                                 .xsmall()
                                 .ghost()
-                                .tooltip("刷新当前远端目录")
-                                .icon(IconName::RefreshCw)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.navigate_sftp(refresh_dir.clone(), Some(window), cx);
+                                .tooltip("收起面板 (Ctrl+E)")
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.layout.show_sftp_panel = false;
+                                    let _ = this.config.save_default();
+                                    cx.notify();
                                 })),
                         ),
                 )
@@ -528,7 +447,7 @@ pub fn render_sftp_drawer(
                             .text_color(pal.ink_muted)
                             .truncate()
                             .child(clipboard_hint.unwrap_or_else(|| {
-                                "右键文件可管理 · 支持直接拖入本地文件上传".to_string()
+                                "右键文件可管理 · 支持直接拖入本地文件或文件夹上传".to_string()
                             })),
                     )
                 }),

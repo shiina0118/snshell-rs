@@ -836,30 +836,11 @@ impl SnShellWorkbench {
         self.connect_host_with_profile(&profile, window, cx);
     }
 
-    pub fn copy_host_ssh_command(&mut self, host_id: &str, cx: &mut Context<Self>) {
+    pub fn copy_host_address(&mut self, host_id: &str, cx: &mut Context<Self>) {
         if let Some(host) = self.config.inventory.find_host(host_id) {
-            let (cmd, feedback) = if host.is_rdp() {
-                let target = if host.port == 3389 {
-                    host.host.clone()
-                } else {
-                    format!("{}:{}", host.host, host.port)
-                };
-                let cmd = if host.rdp.admin_console {
-                    format!("mstsc /v:{target} /admin")
-                } else {
-                    format!("mstsc /v:{target}")
-                };
-                (cmd, "已复制 RDP 命令")
-            } else {
-                let cmd = if host.port == 22 {
-                    format!("ssh {}@{}", host.username, host.host)
-                } else {
-                    format!("ssh -p {} {}@{}", host.port, host.username, host.host)
-                };
-                (cmd, "已复制 SSH 命令")
-            };
-            cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-            self.show_clipboard_feedback(feedback, cx);
+            let addr = host.host.clone();
+            cx.write_to_clipboard(ClipboardItem::new_string(addr.clone()));
+            self.show_clipboard_feedback(format!("已复制地址 {addr}"), cx);
         }
     }
 
@@ -2235,37 +2216,48 @@ impl SnShellWorkbench {
             let Ok(meta) = std::fs::metadata(&local_path) else {
                 continue;
             };
-            if !meta.is_file() {
-                continue;
-            }
-            let Some(file_name) = local_path
+            let Some(entry_name) = local_path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
             else {
                 continue;
             };
-            let total_bytes = meta.len();
             let id = Uuid::new_v4();
-            let remote_target = resolve_posix_path(&remote_dir, &file_name);
+            let remote_target = resolve_posix_path(&remote_dir, &entry_name);
 
-            self.transfer_queue.begin_transfer(
-                id,
-                file_name.clone(),
-                remote_target,
-                local_path.to_string_lossy().to_string(),
-                TransferDirection::Upload,
-                total_bytes,
-            );
-            tab.session
-                .request_upload_file(id, local_path, remote_dir.clone(), file_name);
-            started_count += 1;
+            if meta.is_file() {
+                let total_bytes = meta.len();
+                self.transfer_queue.begin_transfer(
+                    id,
+                    entry_name.clone(),
+                    remote_target,
+                    local_path.to_string_lossy().to_string(),
+                    TransferDirection::Upload,
+                    total_bytes,
+                );
+                tab.session
+                    .request_upload_file(id, local_path, remote_dir.clone(), entry_name);
+                started_count += 1;
+            } else if meta.is_dir() {
+                self.transfer_queue.begin_transfer(
+                    id,
+                    format!("{entry_name}/"),
+                    remote_target,
+                    local_path.to_string_lossy().to_string(),
+                    TransferDirection::Upload,
+                    0,
+                );
+                tab.session
+                    .request_upload_dir(id, local_path, remote_dir.clone(), entry_name);
+                started_count += 1;
+            }
         }
 
         if started_count > 0 {
             self.config.layout.show_sftp_panel = true;
             cx.notify();
         } else {
-            self.show_clipboard_feedback("仅支持上传文件（目录请先打包）", cx);
+            self.show_clipboard_feedback("未检测到可上传的本地文件或文件夹", cx);
         }
     }
 

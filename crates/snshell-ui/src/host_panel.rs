@@ -179,16 +179,12 @@ fn build_host_menu_popover(
                         });
                     }),
                 )
-                // 3rd menu item: 复制 SSH / RDP 命令
+                // 3rd menu item: 复制地址
                 .child(
                     menu_item(
                         format!("hm-copy-{hid_copy}"),
                         IconName::Copy,
-                        if is_rdp {
-                            "复制 RDP 命令"
-                        } else {
-                            "复制 SSH 命令"
-                        },
+                        "复制地址",
                         pal.ink_primary,
                         pal.ink_secondary,
                     )
@@ -198,7 +194,7 @@ fn build_host_menu_popover(
                         let _ = ent_copy.update(cx, |this, cx| {
                             this.open_host_menu_id = None;
                             this.confirming_delete_host_id = None;
-                            this.copy_host_ssh_command(&hid_copy, cx);
+                            this.copy_host_address(&hid_copy, cx);
                             cx.notify();
                         });
                     }),
