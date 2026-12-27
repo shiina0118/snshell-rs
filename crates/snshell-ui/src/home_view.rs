@@ -93,7 +93,6 @@ pub fn render_home_dashboard(
     let hosts = workbench.config.inventory.recent_or_suggested_hosts(6);
     let total_groups = workbench.config.inventory.groups.len();
     let total_hosts = workbench.config.inventory.hosts.len();
-    let total_quick_cmds = workbench.config.inventory.quick_commands.len();
     let toast_msg = workbench.active_clipboard_feedback().map(str::to_string);
 
     let card_bg = if pal.is_dark {
@@ -107,223 +106,153 @@ pub fn render_home_dashboard(
         hsla(0.0, 0.0, 0.945, 1.0)
     };
 
-    // Build 2-column rows of recent / frequent host cards
-    let mut host_card_rows: Vec<AnyElement> = Vec::new();
-    for pair in hosts.chunks(2) {
-        let mut row_items: Vec<AnyElement> = Vec::new();
-        for host in pair {
-            let host_id = host.id.clone();
-            let edit_host_id = host.id.clone();
-            let group_name = workbench
-                .config
-                .inventory
-                .find_group(&host.group_id)
-                .map(|g| g.name.clone())
-                .unwrap_or_default();
-            let is_rdp = host.is_rdp();
-            let is_open = workbench.is_host_active(&host.id);
+    // Build 2-column grid of recent / frequent host cards
+    let mut host_cards: Vec<AnyElement> = Vec::new();
+    for host in &hosts {
+        let host_id = host.id.clone();
+        let edit_host_id = host.id.clone();
+        let group_name = workbench
+            .config
+            .inventory
+            .find_group(&host.group_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        let is_rdp = host.is_rdp();
+        let is_open = workbench.is_host_active(&host.id);
 
-            let dot_color = if is_open {
-                pal.emerald
-            } else {
-                pal.ink_primary
-            };
+        let dot_color = if is_open {
+            pal.emerald
+        } else {
+            pal.ink_primary
+        };
 
-            let card = v_flex()
-                .id(SharedString::from(format!("home-host-card-{}", host.id)))
-                .flex_1()
-                .min_w_0()
-                .cursor_pointer()
-                .p_3p5()
-                .gap_2()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(pal.subtle_line)
-                .bg(card_bg)
-                .hover(move |s| s.bg(card_hover).border_color(pal.canvas_ring))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_or_focus_host(&host_id, window, cx);
-                }))
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(7.))
-                                        .h(px(7.))
-                                        .rounded(px(99.))
-                                        .bg(dot_color),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.ink_primary)
-                                        .truncate()
-                                        .child(host.name.clone()),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_1()
-                                .when(is_rdp, |row| {
-                                    row.child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(px(4.))
-                                            .bg(pal.field_bg)
-                                            .border_1()
-                                            .border_color(pal.subtle_line)
-                                            .font_family("Consolas")
-                                            .text_size(px(10.5))
-                                            .text_color(pal.ink_secondary)
-                                            .child("RDP"),
-                                    )
-                                })
-                                .when(!group_name.is_empty(), |row| {
-                                    row.child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(5.))
-                                            .bg(pal.field_bg)
-                                            .border_1()
-                                            .border_color(pal.subtle_line)
-                                            .text_size(px(11.))
-                                            .text_color(pal.ink_muted)
-                                            .child(group_name),
-                                    )
-                                })
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "home-edit-host-{}",
-                                        host.id
-                                    )))
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip("编辑主机")
-                                    .icon(IconName::Settings)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_edit_host_modal(&edit_host_id, window, cx);
-                                    })),
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .font_family("Consolas")
-                                .text_size(px(12.))
-                                .text_color(pal.ink_muted)
-                                .truncate()
-                                .child(host.endpoint()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(if is_open { pal.emerald } else { pal.ink_muted })
-                                .child(if is_rdp {
-                                    if is_open {
-                                        "远程桌面运行中"
-                                    } else {
-                                        "启动远程桌面 →"
-                                    }
-                                } else if is_open {
-                                    "已连接 · 切换"
-                                } else {
-                                    "点击连接 →"
-                                }),
-                        ),
-                )
-                .into_any_element();
-
-            row_items.push(card);
-        }
-
-        // Pad second column if odd count so cards keep equal 50% width
-        if pair.len() == 1 {
-            row_items.push(div().flex_1().into_any_element());
-        }
-
-        host_card_rows.push(
-            h_flex()
-                .w_full()
-                .gap_3()
-                .children(row_items)
-                .into_any_element(),
-        );
-    }
-
-    let action_card = |id: &'static str,
-                       icon: IconName,
-                       title: &'static str,
-                       desc: SharedString| {
-        h_flex()
-            .id(SharedString::from(id))
-            .flex_1()
+        let card = v_flex()
+            .id(SharedString::from(format!("home-host-card-{}", host.id)))
+            .w_full()
             .min_w_0()
             .cursor_pointer()
             .p_3p5()
-            .gap_3()
+            .gap_2()
             .rounded(px(10.))
             .border_1()
             .border_color(pal.subtle_line)
             .bg(card_bg)
-            .items_center()
             .hover(move |s| s.bg(card_hover).border_color(pal.canvas_ring))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_or_focus_host(&host_id, window, cx);
+            }))
             .child(
-                div()
-                    .flex_none()
-                    .w(px(34.))
-                    .h(px(34.))
-                    .rounded(px(8.))
-                    .bg(pal.field_bg)
-                    .border_1()
-                    .border_color(pal.subtle_line)
-                    .flex()
+                h_flex()
+                    .justify_between()
                     .items_center()
-                    .justify_center()
-                    .child(Icon::new(icon).size(px(16.)).text_color(pal.ink_primary)),
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded(px(99.))
+                                    .bg(dot_color),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_primary)
+                                    .truncate()
+                                    .child(host.name.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .when(is_rdp, |row| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .bg(pal.field_bg)
+                                        .border_1()
+                                        .border_color(pal.subtle_line)
+                                        .font_family("Consolas")
+                                        .text_size(px(10.5))
+                                        .text_color(pal.ink_secondary)
+                                        .child("RDP"),
+                                )
+                            })
+                            .when(!group_name.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(5.))
+                                        .bg(pal.field_bg)
+                                        .border_1()
+                                        .border_color(pal.subtle_line)
+                                        .text_size(px(11.))
+                                        .text_color(pal.ink_muted)
+                                        .child(group_name),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "home-edit-host-{}",
+                                    host.id
+                                )))
+                                .xsmall()
+                                .ghost()
+                                .tooltip("编辑主机")
+                                .icon(IconName::Settings)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_edit_host_modal(&edit_host_id, window, cx);
+                                })),
+                            ),
+                    ),
             )
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.ink_primary)
+                            .font_family("Consolas")
+                            .text_size(px(12.))
+                            .text_color(pal.ink_muted)
                             .truncate()
-                            .child(title),
+                            .child(host.endpoint()),
                     )
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(pal.ink_muted)
-                            .truncate()
-                            .child(desc),
+                            .text_color(if is_open { pal.emerald } else { pal.ink_muted })
+                            .child(if is_rdp {
+                                if is_open {
+                                    "远程桌面运行中"
+                                } else {
+                                    "启动远程桌面 →"
+                                }
+                            } else if is_open {
+                                "已连接 · 切换"
+                            } else {
+                                "点击连接 →"
+                            }),
                     ),
             )
-    };
+            .into_any_element();
+
+        host_cards.push(card);
+    }
 
     let kbd_chip = |key: &'static str, label: &'static str| {
         h_flex()
@@ -449,56 +378,6 @@ pub fn render_home_dashboard(
                                 })),
                         ),
                 )
-                // Quick Actions Row
-                .child(
-                    v_flex()
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.ink_secondary)
-                                .child("快捷操作"),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .child(
-                                    action_card(
-                                        "home-act-new-host",
-                                        IconName::Plus,
-                                        "新建远程主机",
-                                        "配置 Linux SSH 或 Windows RDP".into(),
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_host_modal(window, cx);
-                                    })),
-                                )
-                                .child(
-                                    action_card(
-                                        "home-act-new-group",
-                                        IconName::Folder,
-                                        "新建主机分组",
-                                        "按环境或业务分类管理节点".into(),
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_group_modal(window, cx);
-                                    })),
-                                )
-                                .child(
-                                    action_card(
-                                        "home-act-quick-cmds",
-                                        IconName::SquareTerminal,
-                                        "快捷指令管理",
-                                        format!("自定义管理 {total_quick_cmds} 条常用运维命令")
-                                            .into(),
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_quick_commands_modal(window, cx);
-                                    })),
-                                ),
-                        ),
-                )
                 // Recent / Suggested Connections Grid
                 .child(
                     v_flex()
@@ -525,7 +404,7 @@ pub fn render_home_dashboard(
                                         .child("点击卡片立即连接"),
                                 ),
                         )
-                        .when(host_card_rows.is_empty(), |this| {
+                        .when(host_cards.is_empty(), |this| {
                             this.child(
                                 v_flex()
                                     .p_6()
@@ -553,8 +432,16 @@ pub fn render_home_dashboard(
                                     ),
                             )
                         })
-                        .when(!host_card_rows.is_empty(), |this| {
-                            this.child(v_flex().gap_2p5().children(host_card_rows))
+                        .when(!host_cards.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .grid()
+                                    .grid_cols(2)
+                                    .gap_x_3()
+                                    .gap_y_2p5()
+                                    .children(host_cards),
+                            )
                         }),
                 )
                 // Subtle Keyboard Shortcut Hint Row

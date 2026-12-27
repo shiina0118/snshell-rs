@@ -301,6 +301,14 @@ fn render_host_row(
     let hover_host_id = host.id.clone();
     let right_click_host_id = host.id.clone();
 
+    let trimmed_name = host.name.trim();
+    let has_alias = !trimmed_name.is_empty() && trimmed_name != host.host.trim();
+    let display_label = if has_alias {
+        trimmed_name.to_string()
+    } else {
+        host.host.clone()
+    };
+
     let dot_color = if is_active || is_connected {
         pal.emerald
     } else {
@@ -378,43 +386,32 @@ fn render_host_row(
                             div()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::NORMAL)
+                                .when(!has_alias, |d| d.font_family("Consolas"))
                                 .text_color(if is_active {
                                     pal.ink_primary
                                 } else {
                                     pal.ink_secondary
                                 })
                                 .truncate()
-                                .child(host.name.clone()),
+                                .child(display_label),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .when(is_rdp, |row| {
-                            row.child(
-                                div()
-                                    .px_1()
-                                    .py(px(0.5))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(pal.subtle_line)
-                                    .bg(pal.field_bg)
-                                    .font_family("Consolas")
-                                    .text_size(px(10.))
-                                    .text_color(pal.ink_secondary)
-                                    .child("RDP"),
-                            )
-                        })
-                        .child(
-                            div()
-                                .font_family("Consolas")
-                                .text_size(px(11.5))
-                                .text_color(pal.ink_muted)
-                                .child(host.host.clone()),
-                        ),
-                ),
+                .when(is_rdp, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .py(px(0.5))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(pal.subtle_line)
+                            .bg(pal.field_bg)
+                            .font_family("Consolas")
+                            .text_size(px(10.))
+                            .text_color(pal.ink_secondary)
+                            .child("RDP"),
+                    )
+                }),
         )
         // Lazily build the `⋮` popup menu ONLY when hovered or open (zero allocation overhead on idle rows)
         .when(show_host_menu_btn, |this| {
